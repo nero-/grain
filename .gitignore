@@ -1,0 +1,24 @@
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Build / Metal artifacts
+target/
+build/
+*.o
+*.a
+*.dylib
+*.air
+*.metallib
+*.mtlarchive
+*.bin
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
