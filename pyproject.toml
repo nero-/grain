@@ -14,10 +14,13 @@ dependencies = []
 dev = ["pytest>=8.0"]
 
 [tool.setuptools]
-package-dir = {"" = "python"}
+package-dir = {"" = "python", "grain._include" = "include", "grain._kernels" = "kernels"}
+packages = ["grain", "grain._include", "grain._kernels"]
+include-package-data = true
 
-[tool.setuptools.packages.find]
-where = ["python"]
+[tool.setuptools.package-data]
+"grain._include" = ["**/*.h"]
+"grain._kernels" = ["**/*.metal"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

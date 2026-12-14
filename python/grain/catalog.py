@@ -13,12 +13,24 @@ def repo_root() -> Path:
 
 def include_dir() -> Path:
     """Return the path to `include/` containing `grain/*.h` headers."""
-    return repo_root() / "include"
+    src = repo_root() / "include"
+    if src.is_dir():
+        return src
+    packaged = Path(__file__).resolve().parent / "_include"
+    if packaged.is_dir():
+        return packaged
+    return src
 
 
 def kernels_dir() -> Path:
     """Return the path to `kernels/` containing MSL 4.1 `.metal` sources."""
-    return repo_root() / "kernels"
+    src = repo_root() / "kernels"
+    if src.is_dir():
+        return src
+    packaged = Path(__file__).resolve().parent / "_kernels"
+    if packaged.is_dir():
+        return packaged
+    return src
 
 
 @dataclass(frozen=True)
@@ -682,7 +694,8 @@ def list_kernels(family: str | None = None) -> list[KernelSpec]:
 
 def kernel_path(name: str) -> Path:
     """Return the absolute filesystem path to a registered kernel's `.metal` file."""
-    return repo_root() / KERNEL_CATALOG[name].rel_path
+    rel = KERNEL_CATALOG[name].rel_path.removeprefix("kernels/")
+    return kernels_dir() / rel
 
 
 def list_entry_points() -> list[str]:
