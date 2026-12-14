@@ -1,0 +1,173 @@
+"""Unit tests for the `grain` Python catalog, layout rules, and leaf boundary."""
+
+from __future__ import annotations
+
+import ast
+import re
+import struct
+
+import pytest
+
+import grain
+from grain.catalog import ABI_STRUCTS, KERNEL_CATALOG, kernel_path, list_entry_points, repo_root
+from grain.specialize import (
+    align_up,
+    pack_act_prep_params,
+    pack_bandwidth_params,
+    pack_gemm_params,
+    pack_qa8_params,
+    pack_qmv_params,
+    preprocess_msl,
+    s_elems_for_bits,
+    scale_stride_ue8m0,
+    validate_mx_tensor_layout,
+    validate_qa8_layout,
+)
+from grain.tuning_space import (
+    M0_1_SIZES_MIB,
+    M0_2_M_VALUES,
+    M0_2_NK_SHAPES,
+    VALID_MATMUL_TILES,
+    candidate_configs,
+    select_qmv_bm,
+)
+
+FORBIDDEN_IMPORTS = {"superalloy", "alloys", "smelt", "quench", "crucible", "forge", "ingot"}
+
+
+def test_leaf_repo_zero_forbidden_imports() -> None:
+    """Enforce the 3-repo acyclic DAG: `grain` must never import `superalloy` or `alloys`."""
+    py_root = repo_root() / "python" / "grain"
+    py_files = sorted(py_root.rglob("*.py"))
+    assert py_files, "Expected Python modules under python/grain/"
+
+    for path in py_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    assert top not in FORBIDDEN_IMPORTS, f"{path} imports forbidden module {top!r}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".")[0]
+                assert top not in FORBIDDEN_IMPORTS, f"{path} imports forbidden module {top!r}"
+
+
+def test_all_catalog_kernels_and_entry_points_exist() -> None:
+    """Every catalog entry maps to an existing `.metal` file containing every entry point."""
+    assert len(KERNEL_CATALOG) == 15
+    assert len(list_entry_points()) == 55
+
+    for name, spec in KERNEL_CATALOG.items():
+        path = kernel_path(name)
+        assert path.is_file(), f"Missing kernel file for {name}: {path}"
+        src = path.read_text(encoding="utf-8")
+        for ep in spec.entry_points:
+            assert ep in src, f"Entry point {ep!r} not found in {path}"
+        assert spec.abi_struct in ABI_STRUCTS
+        assert spec.msl_version == "4.1"
+        if spec.requires_scale_plane:
+            assert spec.transpose_left is False
+            assert spec.transpose_right is True
+
+
+def test_k2880_padded_stride_and_scale_stride_laws() -> None:
+    """Verify silicon-verified K=2880 -> S_elems=3072 (4-bit) / 2944 (8-bit) stride rules."""
+    mxfp4 = validate_mx_tensor_layout(k=2880, rows=4096, bits=4)
+    assert mxfp4.s_elems == 3072
+    assert mxfp4.data_row_bytes == 1536
+    assert mxfp4.data_row_bytes % 128 == 0
+    assert mxfp4.scale_row_bytes == 96  # S_elems / 32, NOT K / 32 (90)!
+    assert mxfp4.data_total_bytes == 4096 * 1536
+    assert mxfp4.scale_total_bytes == 4096 * 96
+
+    mxfp8 = validate_mx_tensor_layout(k=2880, rows=4096, bits=8)
+    assert mxfp8.s_elems == 2944
+    assert mxfp8.data_row_bytes == 2944
+    assert mxfp8.data_row_bytes % 128 == 0
+    assert mxfp8.scale_row_bytes == 92  # 2944 / 32
+
+    assert s_elems_for_bits(4096, 4) == 4096
+    assert s_elems_for_bits(2880, 4) == 3072
+    assert s_elems_for_bits(2880, 8) == 2944
+    assert s_elems_for_bits(2880, 2) == 3072
+    assert scale_stride_ue8m0(3072) == 96
+
+
+def test_mx_and_qa8_validation_rejects_bad_geometry() -> None:
+    with pytest.raises(ValueError, match="multiple of 32"):
+        validate_mx_tensor_layout(k=2888, rows=64, bits=4)
+    with pytest.raises(ValueError, match="128-byte aligned"):
+        validate_mx_tensor_layout(k=2880, rows=64, bits=4, data_offset=64)
+    with pytest.raises(ValueError, match="128-byte aligned"):
+        validate_mx_tensor_layout(k=2880, rows=64, bits=4, scale_offset=32)
+
+    qa8 = validate_qa8_layout(k=2880, rows=4096)
+    assert qa8.num_groups == 45  # non-multiple of 4 (VERDICT.md B2)
+    assert qa8.a_stride_elems == 2944
+    assert qa8.b_stride_elems == 3072
+    assert qa8.b_row_bytes == 1536
+
+    with pytest.raises(ValueError, match="multiple of 64"):
+        validate_qa8_layout(k=2848, rows=64)
+
+
+def test_abi_struct_packing_matches_c_headers() -> None:
+    """Verify exact packed byte sizes and field layouts against `include/grain/abi/linear.h`."""
+    header_text = (repo_root() / "include" / "grain" / "abi" / "linear.h").read_text(encoding="utf-8")
+    for name, spec in ABI_STRUCTS.items():
+        assert f"struct {name}" in header_text
+        assert struct.calcsize(spec.struct_format) == spec.size_bytes
+        assert f"sizeof({name}) == {spec.size_bytes}" in header_text
+
+    b_gemm = pack_gemm_params(64, 4096, 2880, 2880, 3072, 4096, 0, 96)
+    assert len(b_gemm) == 32
+    assert struct.unpack("<8I", b_gemm) == (64, 4096, 2880, 2880, 3072, 4096, 0, 96)
+
+    b_qa8 = pack_qa8_params(64, 4096, 2880, 2944, 3072, 4096, 64)
+    assert len(b_qa8) == 32
+    assert struct.unpack("<8I", b_qa8) == (64, 4096, 2880, 2944, 3072, 4096, 64, 45)
+
+    b_prep = pack_act_prep_params(64, 2880, 2880, 3072, 96, 32)
+    assert len(b_prep) == 32
+    assert struct.unpack("<8I", b_prep) == (64, 2880, 2880, 3072, 96, 32, 0, 0)
+
+    b_qmv = pack_qmv_params(8, 4096, 2880, 2880, 3072, 4096, 96, 32)
+    assert len(b_qmv) == 32
+    assert struct.unpack("<8I", b_qmv) == (8, 4096, 2880, 2880, 3072, 4096, 96, 32)
+
+    b_bw = pack_bandwidth_params(1 << 24, 1)
+    assert len(b_bw) == 16
+    assert struct.unpack("<Q2I", b_bw) == (1 << 24, 1, 0)
+
+
+def test_preprocess_msl_inlines_all_grain_headers() -> None:
+    """Inlining `#include "grain/..."` produces self-contained MSL 4.1 with no leftover grain includes."""
+    dangling = re.compile(r'^\s*#include\s+"grain/', re.MULTILINE)
+    for name in KERNEL_CATALOG:
+        src = preprocess_msl(kernel_path(name))
+        assert not dangling.search(src), f"Dangling grain include left in preprocessed {name}"
+        assert "GRAIN_COMMON_H" in src
+        assert "GRAIN_ABI_LINEAR_H" in src
+
+
+def test_tuning_space_and_dispatch_geometry() -> None:
+    assert M0_1_SIZES_MIB == (64, 256, 1024, 4096)
+    assert M0_2_M_VALUES[0] == 1 and M0_2_M_VALUES[-1] == 4096
+    assert (4096, 2880) in M0_2_NK_SHAPES
+    assert [(t.tm, t.tn) for t in VALID_MATMUL_TILES] == [(32, 32), (64, 32), (64, 64), (128, 64)]
+
+    gemm_cfgs = candidate_configs("gemm_mxfp4_a16_inline", m=65, n=129, k=2880)
+    assert len(gemm_cfgs) == 4
+    by_ep = {c.entry_point: c for c in gemm_cfgs}
+    assert by_ep["gemm_mxfp4_a16_inline_64x64"].grid == (3, 2, 1)
+    assert by_ep["gemm_mxfp4_a16_inline_128x64"].required_threads_per_threadgroup == 128
+
+    qmv_cfgs = candidate_configs("qmv4_mxfp4", m=17, n=129, k=2880)
+    assert len(qmv_cfgs) == 4
+    assert select_qmv_bm(1) == 1
+    assert select_qmv_bm(2) == 2
+    assert select_qmv_bm(4) == 4
+    assert select_qmv_bm(16) == 8
+    assert align_up(2880, 256) == 3072
+    assert hasattr(grain, "KERNEL_CATALOG")

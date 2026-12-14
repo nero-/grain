@@ -1,0 +1,35 @@
+CXX := clang++
+CXXFLAGS := -std=c++20 -fobjc-arc -O2 -Wall -Wextra -Werror -Iinclude -Iharness
+LDFLAGS := -framework Metal -framework Foundation
+
+BUILD_DIR := build
+COMMON_SRC := harness/grain_metal4.mm
+COMMON_HDR := harness/grain_metal4.h harness/grain_ref.h include/grain/common.h include/grain/packed_numeric.h include/grain/abi/linear.h
+
+.PHONY: all clean gate smoke-bw smoke-roofline
+
+all: $(BUILD_DIR)/grain_gate $(BUILD_DIR)/m0_bandwidth $(BUILD_DIR)/m0_matmul_roofline
+
+$(BUILD_DIR):
+	@mkdir -p $(BUILD_DIR)
+
+$(BUILD_DIR)/grain_gate: harness/grain_gate.mm $(COMMON_SRC) $(COMMON_HDR) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) harness/grain_gate.mm $(COMMON_SRC) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/m0_bandwidth: benchmarks/m0_bandwidth.mm $(COMMON_SRC) $(COMMON_HDR) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) benchmarks/m0_bandwidth.mm $(COMMON_SRC) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/m0_matmul_roofline: benchmarks/m0_matmul_roofline.mm $(COMMON_SRC) $(COMMON_HDR) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) benchmarks/m0_matmul_roofline.mm $(COMMON_SRC) $(LDFLAGS) -o $@
+
+gate: $(BUILD_DIR)/grain_gate
+	./$(BUILD_DIR)/grain_gate
+
+smoke-bw: $(BUILD_DIR)/m0_bandwidth
+	./$(BUILD_DIR)/m0_bandwidth --sizes 64 --warmup 2 --iters 5
+
+smoke-roofline: $(BUILD_DIR)/m0_matmul_roofline
+	./$(BUILD_DIR)/m0_matmul_roofline --quick
+
+clean:
+	rm -rf $(BUILD_DIR)
