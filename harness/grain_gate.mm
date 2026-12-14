@@ -1,5 +1,6 @@
 #include "grain_metal4.h"
 #include "grain_ref.h"
+#include "grain_m1_gate.h"
 #include "grain/abi/linear.h"
 
 #include <algorithm>
@@ -81,6 +82,38 @@ struct KernelSuite {
             {"kernels/bench/bandwidth.metal", {
                 {"bw_read_uint4", 0u}, {"bw_write_uint4", 0u}, {"bw_copy_uint4", 0u},
             }},
+            // M1 Norm, RoPE & Activation kernels
+            {"kernels/norm_rope/rmsnorm.metal", {{"rmsnorm_bf16", 256u}}},
+            {"kernels/norm_rope/residual_rmsnorm.metal", {{"residual_rmsnorm_bf16", 256u}}},
+            {"kernels/norm_rope/qk_rmsnorm_rope.metal", {{"qk_rmsnorm_rope_bf16", 128u}}},
+            {"kernels/norm_rope/swiglu.metal", {{"swiglu_bf16", 256u}}},
+            // M1 Paged GQA Attention & KV-Write kernels
+            {"kernels/attention/paged_kv_write.metal", {
+                {"paged_kv_write_bf16", 128u}, {"paged_kv_write_fp8", 128u},
+            }},
+            {"kernels/attention/paged_decode.metal", {
+                {"paged_decode_bf16", 128u}, {"paged_decode_fp8", 128u},
+                {"paged_decode_combine", 128u},
+            }},
+            {"kernels/attention/paged_extend.metal", {
+                {"paged_extend_bf16", 128u}, {"paged_extend_fp8", 128u},
+            }},
+            {"kernels/attention/flash_prefill_nax.metal", {
+                {"flash_prefill_nax_bf16", 128u}, {"flash_prefill_nax_fp8", 128u},
+            }},
+            // M1 Continuation State & Row kernels
+            {"kernels/state/state_copy.metal", {{"state_copy_bytes", 256u}}},
+            {"kernels/state/save_hidden.metal", {{"save_hidden_bf16", 256u}}},
+            {"kernels/state/gather_rows.metal", {
+                {"gather_rows_bf16", 256u}, {"scatter_rows_bf16", 256u},
+            }},
+            // M1 GPU Sampling, Penalty Hist, Logprobs & ABI 6 Completion Finalize kernels
+            {"kernels/sampling/penalty_hist.metal", {
+                {"penalty_hist_init", 256u}, {"penalty_hist_increment", 32u},
+            }},
+            {"kernels/sampling/philox_sample.metal", {{"philox_sample_f32", 256u}}},
+            {"kernels/sampling/logprobs_topk.metal", {{"logprobs_topk_f32", 256u}}},
+            {"kernels/sampling/completion_finalize.metal", {{"completion_finalize_abi6", 32u}}},
         };
 
         for (const auto& f : files) {
@@ -1177,7 +1210,7 @@ int main(int argc, char** argv) {
         std::string root = resolve_grain_root(argc > 0 ? argv[0] : nullptr);
         Metal4Context ctx;
         std::string err;
-        if (!ctx.init(root, 64, err)) {
+        if (!ctx.init(root, 128, err)) {
             std::fprintf(stderr, "Metal4Context init failed: %s\n", err.c_str());
             return 1;
         }
@@ -1289,9 +1322,10 @@ int main(int argc, char** argv) {
         test_bandwidth_sanity(ctx, suite, stats);
 
         // -------------------------------------------------------------------
-        // Artifact 4: Roofline Entry Hook
+        // Artifact 4: Roofline Entry Hook + Complete M1 Kernel Gate Suite
         // -------------------------------------------------------------------
         run_roofline_hook(ctx, suite, stats);
+        grain::m1_gate::run_all_m1_gates(ctx, suite.psos, {stats.passed, stats.failed});
 
         std::printf("\n========================================\n");
         std::printf("GRAIN 4-ARTIFACT GATE SUMMARY: %d PASSED, %d FAILED\n",

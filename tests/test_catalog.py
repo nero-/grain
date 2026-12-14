@@ -14,9 +14,23 @@ from grain.specialize import (
     align_up,
     pack_act_prep_params,
     pack_bandwidth_params,
+    pack_completion_finalize_params,
+    pack_flash_prefill_params,
+    pack_gather_rows_params,
     pack_gemm_params,
+    pack_kv_write_params,
+    pack_logprobs_params,
+    pack_paged_decode_params,
+    pack_paged_extend_params,
+    pack_penalty_hist_params,
+    pack_philox_sample_params,
     pack_qa8_params,
+    pack_qk_norm_rope_params,
     pack_qmv_params,
+    pack_rmsnorm_params,
+    pack_save_hidden_params,
+    pack_state_copy_params,
+    pack_swiglu_params,
     preprocess_msl,
     s_elems_for_bits,
     scale_stride_ue8m0,
@@ -55,8 +69,9 @@ def test_leaf_repo_zero_forbidden_imports() -> None:
 
 def test_all_catalog_kernels_and_entry_points_exist() -> None:
     """Every catalog entry maps to an existing `.metal` file containing every entry point."""
-    assert len(KERNEL_CATALOG) == 15
-    assert len(list_entry_points()) == 55
+    assert len(KERNEL_CATALOG) == 30
+    assert len(list_entry_points()) == 77
+    assert len(ABI_STRUCTS) == 21
 
     for name, spec in KERNEL_CATALOG.items():
         path = kernel_path(name)
@@ -113,12 +128,18 @@ def test_mx_and_qa8_validation_rejects_bad_geometry() -> None:
 
 
 def test_abi_struct_packing_matches_c_headers() -> None:
-    """Verify exact packed byte sizes and field layouts against `include/grain/abi/linear.h`."""
-    header_text = (repo_root() / "include" / "grain" / "abi" / "linear.h").read_text(encoding="utf-8")
+    """Verify exact packed byte sizes and field layouts against all `include/grain/abi/*.h` headers."""
+    header_cache: dict[str, str] = {}
     for name, spec in ABI_STRUCTS.items():
+        if spec.header not in header_cache:
+            hdr_path = repo_root() / "include" / spec.header
+            assert hdr_path.is_file(), f"Missing ABI header for {name}: {hdr_path}"
+            header_cache[spec.header] = hdr_path.read_text(encoding="utf-8")
+        header_text = header_cache[spec.header]
         assert f"struct {name}" in header_text
         assert struct.calcsize(spec.struct_format) == spec.size_bytes
         assert f"sizeof({name}) == {spec.size_bytes}" in header_text
+        assert f"alignof({name}) == {spec.alignment}" in header_text
 
     b_gemm = pack_gemm_params(64, 4096, 2880, 2880, 3072, 4096, 0, 96)
     assert len(b_gemm) == 32
@@ -140,15 +161,32 @@ def test_abi_struct_packing_matches_c_headers() -> None:
     assert len(b_bw) == 16
     assert struct.unpack("<Q2I", b_bw) == (1 << 24, 1, 0)
 
+    assert len(pack_rmsnorm_params(64, 2560, 2560, 2560, 1e-6)) == 32
+    assert len(pack_qk_norm_rope_params(64, 32, 8, 128, 4096, 1024, 1e-6, 1e6)) == 48
+    assert len(pack_swiglu_params(64, 9728, 9728, 9728, 9728, 0)) == 32
+    assert len(pack_kv_write_params(64, 8, 128, 1024, 1024, 64, 128)) == 48
+    assert len(pack_paged_decode_params(4, 32, 8, 128, 4096, 4096, 64, 512, 4, 512, 0.08838835)) == 64
+    assert len(pack_paged_extend_params(64, 4, 32, 8, 128, 4096, 4096, 64, 512, 512, 0.08838835)) == 64
+    assert len(pack_flash_prefill_params(512, 512, 0, 32, 8, 128, 4096, 1024, 1024, 4096, 64, 0, 0.08838835)) == 64
+    assert len(pack_state_copy_params(4, 16, 4096, 4096, 0)) == 32
+    assert len(pack_save_hidden_params(4, 64, 2560, 2560, 16, 8192, 256)) == 32
+    assert len(pack_gather_rows_params(64, 151936, 64, 2560, 2560, 2560)) == 32
+    assert len(pack_penalty_hist_params(4, 4, 151936, 151936)) == 16
+    assert len(pack_philox_sample_params(4, 4, 151936, 151936, 151936, 4748)) == 32
+    assert len(pack_logprobs_params(4, 4, 8, 0, 151936, 151936, 20)) == 32
+    assert len(pack_completion_finalize_params(4, 4, 8, 1, -1)) == 24
+
 
 def test_preprocess_msl_inlines_all_grain_headers() -> None:
     """Inlining `#include "grain/..."` produces self-contained MSL 4.1 with no leftover grain includes."""
     dangling = re.compile(r'^\s*#include\s+"grain/', re.MULTILINE)
-    for name in KERNEL_CATALOG:
+    for name, spec in KERNEL_CATALOG.items():
         src = preprocess_msl(kernel_path(name))
         assert not dangling.search(src), f"Dangling grain include left in preprocessed {name}"
         assert "GRAIN_COMMON_H" in src
-        assert "GRAIN_ABI_LINEAR_H" in src
+        abi_header = ABI_STRUCTS[spec.abi_struct].header
+        guard = abi_header.replace("/", "_").replace(".", "_").upper()
+        assert guard in src, f"Expected ABI guard {guard} in preprocessed {name}"
 
 
 def test_tuning_space_and_dispatch_geometry() -> None:

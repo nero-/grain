@@ -284,3 +284,301 @@ def pack_bandwidth_params(num_vec4: int, iters_per_thread: int = 1) -> bytes:
     """Pack `GrainBandwidthParams` matching `include/grain/abi/linear.h`."""
     spec = ABI_STRUCTS["GrainBandwidthParams"]
     return struct.pack(spec.struct_format, num_vec4, iters_per_thread, 0)
+
+
+def pack_rmsnorm_params(
+    m: int,
+    h: int,
+    in_stride: int,
+    out_stride: int,
+    eps: float = 1e-6,
+    res_stride: int = 0,
+) -> bytes:
+    """Pack `GrainRmsNormParams` matching `include/grain/abi/norm_rope.h`."""
+    spec = ABI_STRUCTS["GrainRmsNormParams"]
+    return struct.pack(spec.struct_format, m, h, in_stride, out_stride, res_stride, eps, 0, 0)
+
+
+def pack_qk_norm_rope_params(
+    m: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    q_stride: int,
+    k_stride: int,
+    eps: float = 1e-6,
+    rope_theta: float = 1_000_000.0,
+    rotary_dim: int = 0,
+) -> bytes:
+    """Pack `GrainQkNormRopeParams` matching `include/grain/abi/norm_rope.h`."""
+    spec = ABI_STRUCTS["GrainQkNormRopeParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        q_stride,
+        k_stride,
+        eps,
+        rope_theta,
+        rotary_dim,
+        0,
+        0,
+        0,
+    )
+
+
+def pack_swiglu_params(
+    m: int,
+    intermediate: int,
+    gate_stride: int,
+    up_stride: int,
+    out_stride: int,
+    layout: int = 0,
+) -> bytes:
+    """Pack `GrainSwigluParams` matching `include/grain/abi/norm_rope.h`."""
+    spec = ABI_STRUCTS["GrainSwigluParams"]
+    return struct.pack(
+        spec.struct_format, m, intermediate, gate_stride, up_stride, out_stride, layout, 0, 0
+    )
+
+
+def pack_kv_write_params(
+    m: int,
+    num_kv_heads: int,
+    head_dim: int,
+    k_stride: int,
+    v_stride: int,
+    page_tokens: int,
+    num_pages: int,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+) -> bytes:
+    """Pack `GrainKvWriteParams` matching `include/grain/abi/attention.h`."""
+    spec = ABI_STRUCTS["GrainKvWriteParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        num_kv_heads,
+        head_dim,
+        k_stride,
+        v_stride,
+        page_tokens,
+        num_pages,
+        0,
+        k_scale,
+        v_scale,
+        0,
+        0,
+    )
+
+
+def pack_paged_decode_params(
+    b: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    q_stride: int,
+    o_stride: int,
+    page_tokens: int,
+    max_pages_per_seq: int,
+    num_splits: int,
+    num_pages: int,
+    sm_scale: float,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+) -> bytes:
+    """Pack `GrainPagedDecodeParams` matching `include/grain/abi/attention.h`."""
+    spec = ABI_STRUCTS["GrainPagedDecodeParams"]
+    return struct.pack(
+        spec.struct_format,
+        b,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        q_stride,
+        o_stride,
+        page_tokens,
+        max_pages_per_seq,
+        num_splits,
+        num_pages,
+        sm_scale,
+        k_scale,
+        v_scale,
+        0,
+        0,
+        0,
+    )
+
+
+def pack_paged_extend_params(
+    m: int,
+    b: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    q_stride: int,
+    o_stride: int,
+    page_tokens: int,
+    max_pages_per_seq: int,
+    num_pages: int,
+    sm_scale: float,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+) -> bytes:
+    """Pack `GrainPagedExtendParams` matching `include/grain/abi/attention.h`."""
+    spec = ABI_STRUCTS["GrainPagedExtendParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        b,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        q_stride,
+        o_stride,
+        page_tokens,
+        max_pages_per_seq,
+        num_pages,
+        sm_scale,
+        k_scale,
+        v_scale,
+        0,
+        0,
+        0,
+    )
+
+
+def pack_flash_prefill_params(
+    m: int,
+    kv_len: int,
+    q_offset: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    q_stride: int,
+    k_stride: int,
+    v_stride: int,
+    o_stride: int,
+    page_tokens: int,
+    is_paged: int,
+    sm_scale: float,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    num_pages: int = 0,
+) -> bytes:
+    """Pack `GrainFlashPrefillParams` matching `include/grain/abi/attention.h`."""
+    spec = ABI_STRUCTS["GrainFlashPrefillParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        kv_len,
+        q_offset,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        q_stride,
+        k_stride,
+        v_stride,
+        o_stride,
+        page_tokens,
+        is_paged,
+        sm_scale,
+        k_scale,
+        v_scale,
+        num_pages,
+    )
+
+
+def pack_state_copy_params(
+    b: int,
+    total_rows: int,
+    row_bytes: int,
+    row_stride: int,
+    mode: int,
+    region_off: int = 0,
+) -> bytes:
+    """Pack `GrainStateCopyParams` matching `include/grain/abi/state.h`."""
+    spec = ABI_STRUCTS["GrainStateCopyParams"]
+    return struct.pack(
+        spec.struct_format, b, total_rows, row_bytes, row_stride, mode, region_off, 0, 0
+    )
+
+
+def pack_save_hidden_params(
+    b: int,
+    m: int,
+    h: int,
+    hidden_stride: int,
+    total_rows: int,
+    row_stride: int,
+    region_off: int,
+) -> bytes:
+    """Pack `GrainSaveHiddenParams` matching `include/grain/abi/state.h`."""
+    spec = ABI_STRUCTS["GrainSaveHiddenParams"]
+    return struct.pack(
+        spec.struct_format, b, m, h, hidden_stride, total_rows, row_stride, region_off, 0
+    )
+
+
+def pack_gather_rows_params(
+    count: int,
+    num_src_rows: int,
+    num_dst_rows: int,
+    h: int,
+    src_stride: int,
+    dst_stride: int,
+) -> bytes:
+    """Pack `GrainGatherRowsParams` matching `include/grain/abi/state.h`."""
+    spec = ABI_STRUCTS["GrainGatherRowsParams"]
+    return struct.pack(
+        spec.struct_format, count, num_src_rows, num_dst_rows, h, src_stride, dst_stride, 0, 0
+    )
+
+
+def pack_penalty_hist_params(b: int, c: int, vocab_size: int, hist_stride: int) -> bytes:
+    """Pack `GrainPenaltyHistParams` matching `include/grain/abi/sampling.h`."""
+    spec = ABI_STRUCTS["GrainPenaltyHistParams"]
+    return struct.pack(spec.struct_format, b, c, vocab_size, hist_stride)
+
+
+def pack_philox_sample_params(
+    b: int,
+    c: int,
+    vocab_size: int,
+    logits_stride: int,
+    hist_stride: int = 0,
+    mask_stride_words: int = 0,
+) -> bytes:
+    """Pack `GrainPhiloxSampleParams` matching `include/grain/abi/sampling.h`."""
+    spec = ABI_STRUCTS["GrainPhiloxSampleParams"]
+    return struct.pack(
+        spec.struct_format, b, c, vocab_size, logits_stride, hist_stride, mask_stride_words, 0, 0
+    )
+
+
+def pack_logprobs_params(
+    b: int,
+    c: int,
+    t: int,
+    step_t: int,
+    vocab_size: int,
+    logits_stride: int,
+    top_k: int = 20,
+) -> bytes:
+    """Pack `GrainLogprobsParams` matching `include/grain/abi/sampling.h`."""
+    spec = ABI_STRUCTS["GrainLogprobsParams"]
+    return struct.pack(spec.struct_format, b, c, t, step_t, vocab_size, logits_stride, top_k, 0)
+
+
+def pack_completion_finalize_params(
+    b: int,
+    c: int,
+    t: int = 8,
+    verification_width: int = 1,
+    draft_cache_consumed: int = -1,
+) -> bytes:
+    """Pack `GrainCompletionFinalizeParams` matching `include/grain/abi/sampling.h`."""
+    spec = ABI_STRUCTS["GrainCompletionFinalizeParams"]
+    return struct.pack(spec.struct_format, b, c, t, verification_width, draft_cache_consumed)
