@@ -31,6 +31,17 @@ struct GrainQa8Params {
     uint32_t num_groups; // K / group_size (supports any multiple of 64, e.g. K=2880 -> 45)
 };
 
+struct GrainPqa8Params {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t A_stride;   // align_up(K, 128) for int8 A, or >= K for bfloat A
+    uint32_t B_stride;   // S_elems = align_up(K, 256) for uint4 packed B
+    uint32_t C_stride;   // elements (>= N)
+    uint32_t group_size; // 64 or 128 (must divide K)
+    uint32_t num_groups; // K / group_size
+};
+
 struct GrainActPrepParams {
     uint32_t M;
     uint32_t K;
@@ -64,6 +75,8 @@ static_assert(sizeof(GrainGemmParams) == 32, "GrainGemmParams must be 32 bytes")
 static_assert(alignof(GrainGemmParams) == 4, "GrainGemmParams must be 4-byte aligned");
 static_assert(sizeof(GrainQa8Params) == 32, "GrainQa8Params must be 32 bytes");
 static_assert(alignof(GrainQa8Params) == 4, "GrainQa8Params must be 4-byte aligned");
+static_assert(sizeof(GrainPqa8Params) == 32, "GrainPqa8Params must be 32 bytes");
+static_assert(alignof(GrainPqa8Params) == 4, "GrainPqa8Params must be 4-byte aligned");
 static_assert(sizeof(GrainActPrepParams) == 32, "GrainActPrepParams must be 32 bytes");
 static_assert(alignof(GrainActPrepParams) == 4, "GrainActPrepParams must be 4-byte aligned");
 static_assert(sizeof(GrainQmvParams) == 32, "GrainQmvParams must be 32 bytes");

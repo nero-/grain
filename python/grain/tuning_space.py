@@ -72,7 +72,7 @@ def candidate_configs(kernel_prefix: str, m: int, n: int, k: int) -> list[Dispat
     if m <= 0 or n <= 0 or k <= 0:
         raise ValueError(f"Shape (M={m}, N={n}, K={k}) must be positive")
 
-    if kernel_prefix in ("qmv4_mxfp4", "qmv4_qa8"):
+    if kernel_prefix in ("qmv4_mxfp4", "qmv4_qa8", "qmv4_pqa8", "qmv8_int8"):
         return [
             DispatchConfig(
                 entry_point=f"{kernel_prefix}_bm{bm}",

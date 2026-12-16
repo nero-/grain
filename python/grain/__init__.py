@@ -39,6 +39,7 @@ from grain.specialize import (
     pack_paged_extend_params,
     pack_penalty_hist_params,
     pack_philox_sample_params,
+    pack_pqa8_params,
     pack_qa8_params,
     pack_qk_norm_rope_params,
     pack_qmv_params,
@@ -50,6 +51,7 @@ from grain.specialize import (
     s_elems_for_bits,
     scale_stride_ue8m0,
     validate_mx_tensor_layout,
+    validate_pqa8_layout,
     validate_qa8_layout,
 )
 from grain.tuning_space import (
@@ -98,6 +100,7 @@ __all__ = [
     "pack_paged_extend_params",
     "pack_penalty_hist_params",
     "pack_philox_sample_params",
+    "pack_pqa8_params",
     "pack_qa8_params",
     "pack_qk_norm_rope_params",
     "pack_qmv_params",
@@ -109,6 +112,7 @@ __all__ = [
     "s_elems_for_bits",
     "scale_stride_ue8m0",
     "validate_mx_tensor_layout",
+    "validate_pqa8_layout",
     "validate_qa8_layout",
     "M0_1_SIZES_MIB",
     "M0_2_M_VALUES",

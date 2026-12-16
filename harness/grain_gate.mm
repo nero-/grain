@@ -52,8 +52,17 @@ struct KernelSuite {
             {"kernels/linear/gemm_bf16.metal", tile_kernels("gemm_bf16")},
             {"kernels/linear/gemm_fp16.metal", tile_kernels("gemm_fp16")},
             {"kernels/linear/gemm_int8.metal", tile_kernels("gemm_int8")},
+            {"kernels/linear/act_quant_int8_per_row.metal", {{"act_quant_int8_per_row", 256u}}},
+            {"kernels/linear/gemm_w8a8_int8.metal", tile_kernels("gemm_w8a8_int8")},
             {"kernels/linear/act_quant_int8_g64.metal", {{"act_quant_int8_g64", 128u}}},
             {"kernels/linear/gemm_qa8.metal", tile_kernels("gemm_qa8")},
+            {"kernels/linear/gemm_qa8_tgi8.metal", tile_kernels("gemm_qa8_tgi8")},
+            {"kernels/linear/gemm_w4a8_longk.metal", [&]() {
+                auto v = tile_kernels("gemm_w4a8_longk");
+                v.push_back({"gemm_w4a8_longk_64x64_bk128", 128u});
+                v.push_back({"gemm_w4a8_longk_128x64_bk128", 128u});
+                return v;
+            }()},
             {"kernels/linear/gemm_bf16_int4.metal", [&]() {
                 auto v = tile_kernels("gemm_bf16_int4_direct");
                 auto v2 = tile_kernels("gemm_bf16_int4_tgdequant");
@@ -78,6 +87,14 @@ struct KernelSuite {
             {"kernels/linear/qmv4_qa8.metal", {
                 {"qmv4_qa8_bm1", 128u}, {"qmv4_qa8_bm2", 128u},
                 {"qmv4_qa8_bm4", 128u}, {"qmv4_qa8_bm8", 128u},
+            }},
+            {"kernels/linear/qmv4_pqa8.metal", {
+                {"qmv4_pqa8_bm1", 128u}, {"qmv4_pqa8_bm2", 128u},
+                {"qmv4_pqa8_bm4", 128u}, {"qmv4_pqa8_bm8", 128u},
+            }},
+            {"kernels/linear/qmv8_int8.metal", {
+                {"qmv8_int8_bm1", 128u}, {"qmv8_int8_bm2", 128u},
+                {"qmv8_int8_bm4", 128u}, {"qmv8_int8_bm8", 128u},
             }},
             {"kernels/bench/bandwidth.metal", {
                 {"bw_read_uint4", 0u}, {"bw_write_uint4", 0u}, {"bw_copy_uint4", 0u},
@@ -1026,6 +1043,538 @@ bool test_qmv4_qa8(Metal4Context& ctx, KernelSuite& suite, uint32_t M, uint32_t 
     }
 }
 
+bool test_w8a8_int8(Metal4Context& ctx, KernelSuite& suite, uint32_t M, uint32_t N, uint32_t K,
+                    const TileCfg& tile, bool outlier_1e5, GateStats& stats) {
+    @autoreleasepool {
+        const uint32_t S8 = grain_s_elems_8bit(K);
+        Rng rng(11001ull + M * 31 + N * 17 + K + (outlier_1e5 ? 99 : 0));
+
+        std::vector<double> X_ref(static_cast<size_t>(M) * K);
+        std::vector<double> B_ref;
+
+        id<MTLBuffer> bufX = ctx.alloc_buffer(static_cast<size_t>(M) * K * sizeof(uint16_t));
+        id<MTLBuffer> bufXq = ctx.alloc_buffer(static_cast<size_t>(M) * S8);
+        id<MTLBuffer> bufXs = ctx.alloc_buffer(static_cast<size_t>(M) * sizeof(float));
+        id<MTLBuffer> bufBq = ctx.alloc_buffer(static_cast<size_t>(N) * S8);
+        id<MTLBuffer> bufBs = ctx.alloc_buffer(static_cast<size_t>(N) * sizeof(float));
+        id<MTLBuffer> bufC = ctx.alloc_buffer((static_cast<size_t>(M) * N + kGuardElems) * sizeof(float));
+        id<MTLBuffer> bufPrepP = ctx.alloc_buffer(sizeof(GrainActPrepParams));
+        id<MTLBuffer> bufGemmP = ctx.alloc_buffer(sizeof(GrainGemmParams));
+        ctx.commit_residency();
+
+        auto* pX = static_cast<uint16_t*>(bufX.contents);
+        for (uint32_t m = 0; m < M; ++m) {
+            const bool zero_row = (!outlier_1e5 && M >= 8 && m == M - 1);
+            for (uint32_t k = 0; k < K; ++k) {
+                float v = zero_row ? 0.0f : rng.uniform_pm1();
+                if (outlier_1e5 && ((m + k) % 61u == 0u)) {
+                    v = (rng.uniform_pm1() >= 0.0f ? 1.0f : -1.0f) * 1e5f;
+                }
+                pX[static_cast<size_t>(m) * K + k] = float_to_bf16(v);
+                X_ref[static_cast<size_t>(m) * K + k] =
+                    static_cast<double>(bf16_to_float(pX[static_cast<size_t>(m) * K + k]));
+            }
+        }
+        generate_w8a8_weights(rng, N, K,
+                              static_cast<int8_t*>(bufBq.contents),
+                              static_cast<float*>(bufBs.contents),
+                              &B_ref);
+
+        poison_bytes(bufXq.contents, static_cast<size_t>(M) * S8);
+        poison_f32(bufXs.contents, M);
+        poison_f32(bufC.contents, static_cast<size_t>(M) * N + kGuardElems);
+
+        GrainActPrepParams prep_p{M, K, K, S8, 1u, 0u, 0, 0};
+        GrainGemmParams gemm_p{M, N, K, S8, S8, N, 0u, 0u};
+        std::memcpy(bufPrepP.contents, &prep_p, sizeof(prep_p));
+        std::memcpy(bufGemmP.contents, &gemm_p, sizeof(gemm_p));
+
+        [ctx.cmd_buf beginCommandBufferWithAllocator:ctx.allocator];
+        id<MTL4ComputeCommandEncoder> enc = [ctx.cmd_buf computeCommandEncoder];
+
+        [enc setComputePipelineState:suite.psos["act_quant_int8_per_row"]];
+        [ctx.arg_table setAddress:bufX.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufXq.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufXs.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufPrepP.gpuAddress atIndex:3];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc barrierAfterEncoderStages:MTLStageDispatch
+                   beforeEncoderStages:MTLStageDispatch
+                     visibilityOptions:MTL4VisibilityOptionDevice];
+
+        std::string kname = std::string("gemm_w8a8_int8_") + tile.suffix;
+        [enc setComputePipelineState:suite.psos[kname]];
+        [ctx.arg_table setAddress:bufXq.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufBq.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufXs.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufBs.gpuAddress atIndex:3];
+        [ctx.arg_table setAddress:bufC.gpuAddress atIndex:4];
+        [ctx.arg_table setAddress:bufGemmP.gpuAddress atIndex:5];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(grain_div_ceil_u32(N, tile.tn), grain_div_ceil_u32(M, tile.tm), 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc endEncoding];
+        [ctx.cmd_buf endCommandBuffer];
+
+        std::string err;
+        if (!ctx.submit_and_wait(err)) {
+            std::printf("[FAIL] W8A8 %s (%u,%u,%u): %s\n", kname.c_str(), M, N, K, err.c_str());
+            ++stats.failed;
+            return false;
+        }
+
+        // Verify zero-padding [K..S8) in X_q and all-zero row scale == 1.0f
+        const auto* pXq = static_cast<const int8_t*>(bufXq.contents);
+        const auto* pXs = static_cast<const float*>(bufXs.contents);
+        const auto* pBq = static_cast<const int8_t*>(bufBq.contents);
+        const auto* pBs = static_cast<const float*>(bufBs.contents);
+        for (uint32_t m = 0; m < M; ++m) {
+            if (!std::isfinite(pXs[m]) || pXs[m] <= 0.0f) {
+                std::printf("[FAIL] W8A8 %s(%u,%u,%u): bad X_scale[%u]=%g\n", kname.c_str(), M, N, K, m, pXs[m]);
+                ++stats.failed;
+                return false;
+            }
+            for (uint32_t k = K; k < S8; ++k) {
+                if (pXq[static_cast<size_t>(m) * S8 + k] != 0) {
+                    std::printf("[FAIL] W8A8 %s(%u,%u,%u): non-zero X_q pad at (%u,%u)\n",
+                                kname.c_str(), M, N, K, m, k);
+                    ++stats.failed;
+                    return false;
+                }
+            }
+        }
+        if (!outlier_1e5 && M >= 8 && pXs[M - 1] != 1.0f) {
+            std::printf("[FAIL] W8A8 %s: zero-row X_scale=%g (expected 1.0)\n", kname.c_str(), pXs[M - 1]);
+            ++stats.failed;
+            return false;
+        }
+
+        // Exact integer+scale arithmetic parity against GPU's quantized X_q/X_scale
+        std::vector<double> C_exact_ref(static_cast<size_t>(M) * N, 0.0);
+        for (uint32_t m = 0; m < M; ++m) {
+            const int8_t* a_row = pXq + static_cast<size_t>(m) * S8;
+            const double as = static_cast<double>(pXs[m]);
+            for (uint32_t n = 0; n < N; ++n) {
+                const int8_t* b_row = pBq + static_cast<size_t>(n) * S8;
+                int64_t dot = 0;
+                for (uint32_t k = 0; k < K; ++k) {
+                    dot += static_cast<int64_t>(a_row[k]) * static_cast<int64_t>(b_row[k]);
+                }
+                C_exact_ref[static_cast<size_t>(m) * N + n] =
+                    static_cast<double>(dot) * as * static_cast<double>(pBs[n]);
+            }
+        }
+        std::string lbl_ex = "W8A8_exact_" + std::string(tile.suffix) + (outlier_1e5 ? "_OUTLIER1e5" : "") +
+                             "(" + std::to_string(M) + "," + std::to_string(N) + "," + std::to_string(K) + ")";
+        bool ok = check_result(lbl_ex, static_cast<const float*>(bufC.contents), C_exact_ref.data(),
+                               M, N, N, 1e-4, 1e-5, stats);
+        if (!outlier_1e5) {
+            std::vector<double> C_ref;
+            ref_gemm_nt_f64(X_ref.data(), B_ref.data(), M, N, K, C_ref);
+            std::string lbl_e2e = "W8A8_e2e_" + std::string(tile.suffix) +
+                                  "(" + std::to_string(M) + "," + std::to_string(N) + "," + std::to_string(K) + ")";
+            ok = check_result(lbl_e2e, static_cast<const float*>(bufC.contents), C_ref.data(),
+                              M, N, N, 3e-2, 1e-2, stats) && ok;
+        }
+        return ok;
+    }
+}
+
+bool test_qmv8_int8(Metal4Context& ctx, KernelSuite& suite, uint32_t M, uint32_t N, uint32_t K,
+                    uint32_t bm, bool outlier_1e5, GateStats& stats) {
+    @autoreleasepool {
+        const uint32_t S8 = grain_s_elems_8bit(K);
+        Rng rng(12001ull + M * 31 + N * 17 + K + bm + (outlier_1e5 ? 99 : 0));
+
+        std::vector<double> X_ref(static_cast<size_t>(M) * K);
+        std::vector<double> B_ref;
+
+        id<MTLBuffer> bufX = ctx.alloc_buffer(static_cast<size_t>(M) * K * sizeof(uint16_t));
+        id<MTLBuffer> bufBq = ctx.alloc_buffer(static_cast<size_t>(N) * S8);
+        id<MTLBuffer> bufBs = ctx.alloc_buffer(static_cast<size_t>(N) * sizeof(float));
+        id<MTLBuffer> bufC = ctx.alloc_buffer((static_cast<size_t>(M) * N + kGuardElems) * sizeof(float));
+        id<MTLBuffer> bufP = ctx.alloc_buffer(sizeof(GrainQmvParams));
+        ctx.commit_residency();
+
+        auto* pX = static_cast<uint16_t*>(bufX.contents);
+        for (size_t i = 0; i < X_ref.size(); ++i) {
+            float v = rng.uniform_pm1();
+            if (outlier_1e5 && (i % 61u == 0u)) v *= 1e5f;
+            pX[i] = float_to_bf16(v);
+            X_ref[i] = static_cast<double>(bf16_to_float(pX[i]));
+        }
+        generate_w8a8_weights(rng, N, K,
+                              static_cast<int8_t*>(bufBq.contents),
+                              static_cast<float*>(bufBs.contents),
+                              &B_ref);
+        poison_f32(bufC.contents, static_cast<size_t>(M) * N + kGuardElems);
+
+        GrainQmvParams params{M, N, K, K, S8, N, 1u, 0u};
+        std::memcpy(bufP.contents, &params, sizeof(params));
+
+        std::string kname = "qmv8_int8_bm" + std::to_string(bm);
+        [ctx.cmd_buf beginCommandBufferWithAllocator:ctx.allocator];
+        id<MTL4ComputeCommandEncoder> enc = [ctx.cmd_buf computeCommandEncoder];
+        [enc setComputePipelineState:suite.psos[kname]];
+        [ctx.arg_table setAddress:bufX.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufBq.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufBs.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufC.gpuAddress atIndex:3];
+        [ctx.arg_table setAddress:bufP.gpuAddress atIndex:4];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(grain_div_ceil_u32(N, 4u), grain_div_ceil_u32(M, bm), 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [ctx.cmd_buf endCommandBuffer];
+
+        std::string err;
+        if (!ctx.submit_and_wait(err)) {
+            std::printf("[FAIL] %s (%u,%u,%u): %s\n", kname.c_str(), M, N, K, err.c_str());
+            ++stats.failed;
+            return false;
+        }
+
+        std::vector<double> C_ref;
+        ref_gemm_nt_f64(X_ref.data(), B_ref.data(), M, N, K, C_ref);
+        std::string lbl = kname + (outlier_1e5 ? "_OUTLIER1e5" : "") +
+                          "(" + std::to_string(M) + "," + std::to_string(N) + "," + std::to_string(K) + ")";
+        return check_result(lbl, static_cast<const float*>(bufC.contents), C_ref.data(),
+                            M, N, N, 5e-3, 1e-3, stats);
+    }
+}
+
+bool test_qa8_tgi8(Metal4Context& ctx, KernelSuite& suite, uint32_t M, uint32_t N, uint32_t K,
+                   const TileCfg& tile, GateStats& stats) {
+    @autoreleasepool {
+        const uint32_t A_stride = grain_s_elems_8bit(K);
+        const uint32_t B_stride = grain_s_elems_4bit(K);
+        const uint32_t num_groups = K / 64u;
+        Rng rng(13001ull + M * 31 + N * 17 + K);
+
+        std::vector<double> X_ref(static_cast<size_t>(M) * K);
+        std::vector<double> W_unsigned_ref;
+
+        id<MTLBuffer> bufX = ctx.alloc_buffer(static_cast<size_t>(M) * K * sizeof(uint16_t));
+        id<MTLBuffer> bufXq = ctx.alloc_buffer(static_cast<size_t>(M) * A_stride);
+        id<MTLBuffer> bufXs = ctx.alloc_buffer(static_cast<size_t>(M) * num_groups * sizeof(float));
+        id<MTLBuffer> bufXsum = ctx.alloc_buffer(static_cast<size_t>(M) * num_groups * sizeof(float));
+        id<MTLBuffer> bufWq = ctx.alloc_buffer(static_cast<size_t>(N) * (B_stride / 2u));
+        id<MTLBuffer> bufWs = ctx.alloc_buffer(static_cast<size_t>(N) * num_groups * sizeof(uint16_t));
+        id<MTLBuffer> bufWb = ctx.alloc_buffer(static_cast<size_t>(N) * num_groups * sizeof(uint16_t));
+        id<MTLBuffer> bufC = ctx.alloc_buffer((static_cast<size_t>(M) * N + kGuardElems) * sizeof(float));
+        id<MTLBuffer> bufPrepP = ctx.alloc_buffer(sizeof(GrainActPrepParams));
+        id<MTLBuffer> bufGemmP = ctx.alloc_buffer(sizeof(GrainQa8Params));
+        ctx.commit_residency();
+
+        auto* pX = static_cast<uint16_t*>(bufX.contents);
+        for (size_t i = 0; i < X_ref.size(); ++i) {
+            pX[i] = float_to_bf16(rng.uniform_pm1());
+            X_ref[i] = static_cast<double>(bf16_to_float(pX[i]));
+        }
+        generate_qa8_weights(rng, N, K,
+                             static_cast<uint8_t*>(bufWq.contents),
+                             static_cast<uint16_t*>(bufWs.contents),
+                             static_cast<uint16_t*>(bufWb.contents),
+                             &W_unsigned_ref);
+
+        poison_bytes(bufXq.contents, static_cast<size_t>(M) * A_stride);
+        poison_f32(bufXs.contents, static_cast<size_t>(M) * num_groups);
+        poison_f32(bufXsum.contents, static_cast<size_t>(M) * num_groups);
+        poison_f32(bufC.contents, static_cast<size_t>(M) * N + kGuardElems);
+
+        GrainActPrepParams prep_p{M, K, K, A_stride, num_groups, 64u, 0, 0};
+        GrainQa8Params gemm_p{M, N, K, A_stride, B_stride, N, 64u, num_groups};
+        std::memcpy(bufPrepP.contents, &prep_p, sizeof(prep_p));
+        std::memcpy(bufGemmP.contents, &gemm_p, sizeof(gemm_p));
+
+        [ctx.cmd_buf beginCommandBufferWithAllocator:ctx.allocator];
+        id<MTL4ComputeCommandEncoder> enc = [ctx.cmd_buf computeCommandEncoder];
+
+        [enc setComputePipelineState:suite.psos["act_quant_int8_g64"]];
+        [ctx.arg_table setAddress:bufX.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufXq.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufXs.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufXsum.gpuAddress atIndex:3];
+        [ctx.arg_table setAddress:bufPrepP.gpuAddress atIndex:4];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(grain_div_ceil_u32(A_stride / 64u, 4u), M, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc barrierAfterEncoderStages:MTLStageDispatch
+                   beforeEncoderStages:MTLStageDispatch
+                     visibilityOptions:MTL4VisibilityOptionDevice];
+
+        std::string kname = std::string("gemm_qa8_tgi8_") + tile.suffix;
+        [enc setComputePipelineState:suite.psos[kname]];
+        [ctx.arg_table setAddress:bufXq.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufWq.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufXs.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufXsum.gpuAddress atIndex:3];
+        [ctx.arg_table setAddress:bufWs.gpuAddress atIndex:4];
+        [ctx.arg_table setAddress:bufWb.gpuAddress atIndex:5];
+        [ctx.arg_table setAddress:bufC.gpuAddress atIndex:6];
+        [ctx.arg_table setAddress:bufGemmP.gpuAddress atIndex:7];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(grain_div_ceil_u32(N, tile.tn), grain_div_ceil_u32(M, tile.tm), 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc endEncoding];
+        [ctx.cmd_buf endCommandBuffer];
+
+        std::string err;
+        if (!ctx.submit_and_wait(err)) {
+            std::printf("[FAIL] QA8_tgi8 %s (%u,%u,%u): %s\n", kname.c_str(), M, N, K, err.c_str());
+            ++stats.failed;
+            return false;
+        }
+
+        const auto* pXq = static_cast<const int8_t*>(bufXq.contents);
+        const auto* pXs = static_cast<const float*>(bufXs.contents);
+        const auto* pXsum = static_cast<const float*>(bufXsum.contents);
+        const auto* pWq = static_cast<const uint8_t*>(bufWq.contents);
+        const auto* pWs = static_cast<const uint16_t*>(bufWs.contents);
+        const auto* pWb = static_cast<const uint16_t*>(bufWb.contents);
+        const uint32_t w_row_bytes = B_stride / 2u;
+
+        std::vector<double> C_quant_ref(static_cast<size_t>(M) * N, 0.0);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (uint32_t g = 0; g < num_groups; ++g) {
+                    int64_t dot = 0;
+                    const int8_t* x_grp = pXq + static_cast<size_t>(m) * A_stride + g * 64u;
+                    const uint8_t* w_grp = pWq + static_cast<size_t>(n) * w_row_bytes + g * 32u;
+                    for (uint32_t j = 0; j < 64u; j += 2u) {
+                        uint8_t byte = w_grp[j / 2u];
+                        dot += static_cast<int64_t>(x_grp[j]) * static_cast<int64_t>(int4_signed_decode(byte & 0x0Fu));
+                        dot += static_cast<int64_t>(x_grp[j + 1u]) * static_cast<int64_t>(int4_signed_decode((byte >> 4u) & 0x0Fu));
+                    }
+                    double xs = static_cast<double>(pXs[static_cast<size_t>(m) * num_groups + g]);
+                    double xsum = static_cast<double>(pXsum[static_cast<size_t>(m) * num_groups + g]);
+                    double ws = static_cast<double>(fp16_to_float(pWs[static_cast<size_t>(n) * num_groups + g]));
+                    double wb = static_cast<double>(fp16_to_float(pWb[static_cast<size_t>(n) * num_groups + g]));
+                    acc += static_cast<double>(dot) * (xs * ws) + xsum * wb;
+                }
+                C_quant_ref[static_cast<size_t>(m) * N + n] = acc;
+            }
+        }
+        std::string lbl_q = "QA8_tgi8_exact_" + std::string(tile.suffix) +
+                            "(" + std::to_string(M) + "," + std::to_string(N) + "," + std::to_string(K) + ")";
+        bool ok_q = check_result(lbl_q, static_cast<const float*>(bufC.contents), C_quant_ref.data(),
+                                 M, N, N, 1e-3, 1e-4, stats);
+
+        std::vector<double> C_ref;
+        ref_gemm_nt_f64(X_ref.data(), W_unsigned_ref.data(), M, N, K, C_ref);
+        std::string lbl = "QA8_tgi8_e2e_" + std::string(tile.suffix) +
+                          "(" + std::to_string(M) + "," + std::to_string(N) + "," + std::to_string(K) + ")";
+        bool ok_e2e = check_result(lbl, static_cast<const float*>(bufC.contents), C_ref.data(),
+                                   M, N, N, 3e-2, 1e-2, stats);
+        return ok_q && ok_e2e;
+    }
+}
+
+bool test_pqa8_longk(Metal4Context& ctx, KernelSuite& suite, uint32_t M, uint32_t N, uint32_t K,
+                     uint32_t group_size, const std::string& suffix, uint32_t tm, uint32_t tn,
+                     bool outlier_1e5, GateStats& stats) {
+    @autoreleasepool {
+        const uint32_t A_stride = grain_s_elems_8bit(K);
+        const uint32_t B_stride = grain_s_elems_4bit(K);
+        const uint32_t num_groups = K / group_size;
+        Rng rng(14001ull + M * 31 + N * 17 + K + group_size * 7 + (outlier_1e5 ? 99 : 0));
+
+        std::vector<double> X_ref(static_cast<size_t>(M) * K);
+        std::vector<int8_t> W_i8_ref;
+        std::vector<double> W_f64_ref;
+
+        id<MTLBuffer> bufX = ctx.alloc_buffer(static_cast<size_t>(M) * K * sizeof(uint16_t));
+        id<MTLBuffer> bufXq = ctx.alloc_buffer(static_cast<size_t>(M) * A_stride);
+        id<MTLBuffer> bufXs = ctx.alloc_buffer(static_cast<size_t>(M) * sizeof(float));
+        id<MTLBuffer> bufBq = ctx.alloc_buffer(static_cast<size_t>(N) * (B_stride / 2u));
+        id<MTLBuffer> bufBs1 = ctx.alloc_buffer(static_cast<size_t>(N) * sizeof(float));
+        id<MTLBuffer> bufBs2 = ctx.alloc_buffer(static_cast<size_t>(N) * num_groups);
+        id<MTLBuffer> bufBz2 = ctx.alloc_buffer(static_cast<size_t>(N) * num_groups);
+        id<MTLBuffer> bufC = ctx.alloc_buffer((static_cast<size_t>(M) * N + kGuardElems) * sizeof(float));
+        id<MTLBuffer> bufPrepP = ctx.alloc_buffer(sizeof(GrainActPrepParams));
+        id<MTLBuffer> bufGemmP = ctx.alloc_buffer(sizeof(GrainPqa8Params));
+        ctx.commit_residency();
+
+        auto* pX = static_cast<uint16_t*>(bufX.contents);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t k = 0; k < K; ++k) {
+                float v = rng.uniform_pm1();
+                if (outlier_1e5 && ((m + k) % 61u == 0u)) {
+                    v = (rng.uniform_pm1() >= 0.0f ? 1.0f : -1.0f) * 1e5f;
+                }
+                pX[static_cast<size_t>(m) * K + k] = float_to_bf16(v);
+                X_ref[static_cast<size_t>(m) * K + k] =
+                    static_cast<double>(bf16_to_float(pX[static_cast<size_t>(m) * K + k]));
+            }
+        }
+        generate_pqa8_weights(rng, N, K, group_size,
+                              static_cast<uint8_t*>(bufBq.contents),
+                              static_cast<float*>(bufBs1.contents),
+                              static_cast<uint8_t*>(bufBs2.contents),
+                              static_cast<uint8_t*>(bufBz2.contents),
+                              &W_i8_ref,
+                              &W_f64_ref);
+
+        poison_bytes(bufXq.contents, static_cast<size_t>(M) * A_stride);
+        poison_f32(bufXs.contents, M);
+        poison_f32(bufC.contents, static_cast<size_t>(M) * N + kGuardElems);
+
+        GrainActPrepParams prep_p{M, K, K, A_stride, 1u, 0u, 0, 0};
+        GrainPqa8Params gemm_p{M, N, K, A_stride, B_stride, N, group_size, num_groups};
+        std::memcpy(bufPrepP.contents, &prep_p, sizeof(prep_p));
+        std::memcpy(bufGemmP.contents, &gemm_p, sizeof(gemm_p));
+
+        [ctx.cmd_buf beginCommandBufferWithAllocator:ctx.allocator];
+        id<MTL4ComputeCommandEncoder> enc = [ctx.cmd_buf computeCommandEncoder];
+
+        [enc setComputePipelineState:suite.psos["act_quant_int8_per_row"]];
+        [ctx.arg_table setAddress:bufX.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufXq.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufXs.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufPrepP.gpuAddress atIndex:3];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc barrierAfterEncoderStages:MTLStageDispatch
+                   beforeEncoderStages:MTLStageDispatch
+                     visibilityOptions:MTL4VisibilityOptionDevice];
+
+        std::string kname = "gemm_w4a8_longk_" + suffix;
+        [enc setComputePipelineState:suite.psos[kname]];
+        [ctx.arg_table setAddress:bufXq.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufBq.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufXs.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufBs1.gpuAddress atIndex:3];
+        [ctx.arg_table setAddress:bufBs2.gpuAddress atIndex:4];
+        [ctx.arg_table setAddress:bufBz2.gpuAddress atIndex:5];
+        [ctx.arg_table setAddress:bufC.gpuAddress atIndex:6];
+        [ctx.arg_table setAddress:bufGemmP.gpuAddress atIndex:7];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(grain_div_ceil_u32(N, tn), grain_div_ceil_u32(M, tm), 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc endEncoding];
+        [ctx.cmd_buf endCommandBuffer];
+
+        std::string err;
+        if (!ctx.submit_and_wait(err)) {
+            std::printf("[FAIL] PQA8 %s g%u (%u,%u,%u): %s\n", kname.c_str(), group_size, M, N, K, err.c_str());
+            ++stats.failed;
+            return false;
+        }
+
+        // Exact integer+scale parity proving bit-exact [-119, 119] progressive unpack & long-K int32 accum
+        const auto* pXq = static_cast<const int8_t*>(bufXq.contents);
+        const auto* pXs = static_cast<const float*>(bufXs.contents);
+        const auto* pBs1 = static_cast<const float*>(bufBs1.contents);
+        std::vector<double> C_exact_ref(static_cast<size_t>(M) * N, 0.0);
+        for (uint32_t m = 0; m < M; ++m) {
+            const int8_t* a_row = pXq + static_cast<size_t>(m) * A_stride;
+            const double as = static_cast<double>(pXs[m]);
+            for (uint32_t n = 0; n < N; ++n) {
+                const int8_t* w_row = W_i8_ref.data() + static_cast<size_t>(n) * K;
+                int64_t dot = 0;
+                for (uint32_t k = 0; k < K; ++k) {
+                    dot += static_cast<int64_t>(a_row[k]) * static_cast<int64_t>(w_row[k]);
+                }
+                C_exact_ref[static_cast<size_t>(m) * N + n] =
+                    static_cast<double>(dot) * as * static_cast<double>(pBs1[n]);
+            }
+        }
+        std::string lbl_ex = "PQA8_exact_" + suffix + "_g" + std::to_string(group_size) +
+                             (outlier_1e5 ? "_OUTLIER1e5" : "") +
+                             "(" + std::to_string(M) + "," + std::to_string(N) + "," + std::to_string(K) + ")";
+        bool ok = check_result(lbl_ex, static_cast<const float*>(bufC.contents), C_exact_ref.data(),
+                               M, N, N, 1e-4, 1e-5, stats);
+        if (!outlier_1e5) {
+            std::vector<double> C_ref;
+            ref_gemm_nt_f64(X_ref.data(), W_f64_ref.data(), M, N, K, C_ref);
+            std::string lbl_e2e = "PQA8_e2e_" + suffix + "_g" + std::to_string(group_size) +
+                                  "(" + std::to_string(M) + "," + std::to_string(N) + "," + std::to_string(K) + ")";
+            ok = check_result(lbl_e2e, static_cast<const float*>(bufC.contents), C_ref.data(),
+                              M, N, N, 3e-2, 1e-2, stats) && ok;
+        }
+        return ok;
+    }
+}
+
+bool test_qmv4_pqa8(Metal4Context& ctx, KernelSuite& suite, uint32_t M, uint32_t N, uint32_t K,
+                    uint32_t group_size, uint32_t bm, bool outlier_1e5, GateStats& stats) {
+    @autoreleasepool {
+        const uint32_t S4 = grain_s_elems_4bit(K);
+        const uint32_t num_groups = K / group_size;
+        Rng rng(15001ull + M * 31 + N * 17 + K + group_size * 7 + bm + (outlier_1e5 ? 99 : 0));
+
+        std::vector<double> X_ref(static_cast<size_t>(M) * K);
+        std::vector<double> W_f64_ref;
+
+        id<MTLBuffer> bufX = ctx.alloc_buffer(static_cast<size_t>(M) * K * sizeof(uint16_t));
+        id<MTLBuffer> bufBq = ctx.alloc_buffer(static_cast<size_t>(N) * (S4 / 2u));
+        id<MTLBuffer> bufBs1 = ctx.alloc_buffer(static_cast<size_t>(N) * sizeof(float));
+        id<MTLBuffer> bufBs2 = ctx.alloc_buffer(static_cast<size_t>(N) * num_groups);
+        id<MTLBuffer> bufBz2 = ctx.alloc_buffer(static_cast<size_t>(N) * num_groups);
+        id<MTLBuffer> bufC = ctx.alloc_buffer((static_cast<size_t>(M) * N + kGuardElems) * sizeof(float));
+        id<MTLBuffer> bufP = ctx.alloc_buffer(sizeof(GrainPqa8Params));
+        ctx.commit_residency();
+
+        auto* pX = static_cast<uint16_t*>(bufX.contents);
+        for (size_t i = 0; i < X_ref.size(); ++i) {
+            float v = rng.uniform_pm1();
+            if (outlier_1e5 && (i % 61u == 0u)) v *= 1e5f;
+            pX[i] = float_to_bf16(v);
+            X_ref[i] = static_cast<double>(bf16_to_float(pX[i]));
+        }
+        generate_pqa8_weights(rng, N, K, group_size,
+                              static_cast<uint8_t*>(bufBq.contents),
+                              static_cast<float*>(bufBs1.contents),
+                              static_cast<uint8_t*>(bufBs2.contents),
+                              static_cast<uint8_t*>(bufBz2.contents),
+                              nullptr,
+                              &W_f64_ref);
+        poison_f32(bufC.contents, static_cast<size_t>(M) * N + kGuardElems);
+
+        GrainPqa8Params params{M, N, K, K, S4, N, group_size, num_groups};
+        std::memcpy(bufP.contents, &params, sizeof(params));
+
+        std::string kname = "qmv4_pqa8_bm" + std::to_string(bm);
+        [ctx.cmd_buf beginCommandBufferWithAllocator:ctx.allocator];
+        id<MTL4ComputeCommandEncoder> enc = [ctx.cmd_buf computeCommandEncoder];
+        [enc setComputePipelineState:suite.psos[kname]];
+        [ctx.arg_table setAddress:bufX.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufBq.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufBs1.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufBs2.gpuAddress atIndex:3];
+        [ctx.arg_table setAddress:bufBz2.gpuAddress atIndex:4];
+        [ctx.arg_table setAddress:bufC.gpuAddress atIndex:5];
+        [ctx.arg_table setAddress:bufP.gpuAddress atIndex:6];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(grain_div_ceil_u32(N, 4u), grain_div_ceil_u32(M, bm), 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [ctx.cmd_buf endCommandBuffer];
+
+        std::string err;
+        if (!ctx.submit_and_wait(err)) {
+            std::printf("[FAIL] %s g%u (%u,%u,%u): %s\n", kname.c_str(), group_size, M, N, K, err.c_str());
+            ++stats.failed;
+            return false;
+        }
+
+        std::vector<double> C_ref;
+        ref_gemm_nt_f64(X_ref.data(), W_f64_ref.data(), M, N, K, C_ref);
+        std::string lbl = kname + "_g" + std::to_string(group_size) + (outlier_1e5 ? "_OUTLIER1e5" : "") +
+                          "(" + std::to_string(M) + "," + std::to_string(N) + "," + std::to_string(K) + ")";
+        return check_result(lbl, static_cast<const float*>(bufC.contents), C_ref.data(),
+                            M, N, N, 5e-3, 1e-3, stats);
+    }
+}
+
 bool test_bandwidth_sanity(Metal4Context& ctx, KernelSuite& suite, GateStats& stats) {
     @autoreleasepool {
         const size_t bytes = 1024 * 1024; // 1 MiB
@@ -1243,7 +1792,11 @@ int main(int argc, char** argv) {
             test_path1_bf16(ctx, suite, M, N, K, t, stats);
             test_path2_fp16(ctx, suite, M, N, K, t, stats);
             test_path3_int8(ctx, suite, M, N, K, t, stats);
+            test_w8a8_int8(ctx, suite, M, N, K, t, /*outlier=*/false, stats);
             test_path4_qa8(ctx, suite, M, N, K, t, stats);
+            test_qa8_tgi8(ctx, suite, M, N, K, t, stats);
+            test_pqa8_longk(ctx, suite, M, N, K, 64u, "64x64", 64u, 64u, /*outlier=*/false, stats);
+            test_pqa8_longk(ctx, suite, M, N, K, 128u, "64x64_bk128", 64u, 64u, /*outlier=*/false, stats);
             test_path5_bf16_int4(ctx, suite, M, N, K, t, /*tgdequant=*/false, stats);
             test_path5_bf16_int4(ctx, suite, M, N, K, t, /*tgdequant=*/true, stats);
             test_path6_mxfp4_a16(ctx, suite, M, N, K, t, /*use_handle=*/true, /*outlier=*/false, stats);
@@ -1254,6 +1807,9 @@ int main(int argc, char** argv) {
                 for (uint32_t bm : {1u, 2u, 4u, 8u}) {
                     test_qmv4_mxfp4(ctx, suite, M, N, K, bm, /*outlier=*/false, stats);
                     test_qmv4_qa8(ctx, suite, M, N, K, bm, stats);
+                    test_qmv4_pqa8(ctx, suite, M, N, K, 64u, bm, /*outlier=*/false, stats);
+                    test_qmv4_pqa8(ctx, suite, M, N, K, 128u, bm, /*outlier=*/false, stats);
+                    test_qmv8_int8(ctx, suite, M, N, K, bm, /*outlier=*/false, stats);
                 }
             }
         }
@@ -1267,6 +1823,11 @@ int main(int argc, char** argv) {
         test_path7_mxfp4_a4(ctx, suite, 37, 97, 512, kTiles[2], /*outlier=*/true, stats);
         test_path8_mxfp8_a8(ctx, suite, 37, 97, 512, kTiles[2], /*outlier=*/true, stats);
         test_qmv4_mxfp4(ctx, suite, 8, 97, 512, 4u, /*outlier=*/true, stats);
+        test_w8a8_int8(ctx, suite, 37, 97, 512, kTiles[2], /*outlier=*/true, stats);
+        test_pqa8_longk(ctx, suite, 37, 97, 512, 64u, "64x64", 64u, 64u, /*outlier=*/true, stats);
+        test_pqa8_longk(ctx, suite, 37, 97, 512, 128u, "128x64_bk128", 128u, 64u, /*outlier=*/true, stats);
+        test_qmv4_pqa8(ctx, suite, 8, 97, 512, 64u, 4u, /*outlier=*/true, stats);
+        test_qmv8_int8(ctx, suite, 8, 97, 512, 4u, /*outlier=*/true, stats);
 
         // -------------------------------------------------------------------
         // Artifact 2: Boundary Shape Sweep (tile +/- 1, N % 32 +/- 1, K % 256 +/- 64,
@@ -1290,7 +1851,18 @@ int main(int argc, char** argv) {
             test_path1_bf16(ctx, suite, sc.M, sc.N, sc.K, t, stats);
             test_path2_fp16(ctx, suite, sc.M, sc.N, sc.K, t, stats);
             test_path3_int8(ctx, suite, sc.M, sc.N, sc.K, t, stats);
+            test_w8a8_int8(ctx, suite, sc.M, sc.N, sc.K, t, false, stats);
             test_path4_qa8(ctx, suite, sc.M, sc.N, sc.K, t, stats);
+            test_qa8_tgi8(ctx, suite, sc.M, sc.N, sc.K, t, stats);
+            test_pqa8_longk(ctx, suite, sc.M, sc.N, sc.K, 64u, t.suffix, t.tm, t.tn, false, stats);
+            if ((sc.K % 128u) == 0u && sc.tile_idx >= 2) {
+                test_pqa8_longk(ctx, suite, sc.M, sc.N, sc.K, 128u,
+                                std::string(t.suffix) + "_bk128", t.tm, t.tn, false, stats);
+            }
+            if ((sc.K % 128u) != 0u && sc.tile_idx == 2) {
+                // Exercises BK=128 partial-K tail handling (K=192, K=320) with g=64!
+                test_pqa8_longk(ctx, suite, sc.M, sc.N, sc.K, 64u, "64x64_bk128", 64u, 64u, false, stats);
+            }
             test_path5_bf16_int4(ctx, suite, sc.M, sc.N, sc.K, t, false, stats);
             test_path5_bf16_int4(ctx, suite, sc.M, sc.N, sc.K, t, true, stats);
             test_path6_mxfp4_a16(ctx, suite, sc.M, sc.N, sc.K, t, true, false, stats);
@@ -1306,7 +1878,10 @@ int main(int argc, char** argv) {
             test_path1_bf16(ctx, suite, M, N, K, t, stats);
             test_path2_fp16(ctx, suite, M, N, K, t, stats);
             test_path3_int8(ctx, suite, M, N, K, t, stats);
+            test_w8a8_int8(ctx, suite, M, N, K, t, false, stats);
             test_path4_qa8(ctx, suite, M, N, K, t, stats);
+            test_qa8_tgi8(ctx, suite, M, N, K, t, stats);
+            test_pqa8_longk(ctx, suite, M, N, K, 64u, t.suffix, t.tm, t.tn, false, stats);
             test_path5_bf16_int4(ctx, suite, M, N, K, t, false, stats);
             test_path5_bf16_int4(ctx, suite, M, N, K, t, true, stats);
             test_path6_mxfp4_a16(ctx, suite, M, N, K, t, true, false, stats);
@@ -1318,7 +1893,12 @@ int main(int argc, char** argv) {
         for (uint32_t bm : {1u, 2u, 4u, 8u}) {
             test_qmv4_mxfp4(ctx, suite, 17, 129, 2880, bm, false, stats);
             test_qmv4_qa8(ctx, suite, 17, 129, 2880, bm, stats);
+            test_qmv4_pqa8(ctx, suite, 17, 129, 2880, 64u, bm, false, stats);
+            test_qmv8_int8(ctx, suite, 17, 129, 2880, bm, false, stats);
         }
+        // Also test K = 2880 with BK=128 variants (partial K tail: 2880 = 22*128 + 64)
+        test_pqa8_longk(ctx, suite, 65, 129, 2880, 64u, "64x64_bk128", 64u, 64u, false, stats);
+        test_pqa8_longk(ctx, suite, 65, 129, 2880, 64u, "128x64_bk128", 128u, 64u, false, stats);
         test_bandwidth_sanity(ctx, suite, stats);
 
         // -------------------------------------------------------------------

@@ -154,6 +154,27 @@ def validate_qa8_layout(k: int, rows: int, group_size: int = GRAIN_QA8_GROUP_SIZ
     )
 
 
+def validate_pqa8_layout(k: int, rows: int, group_size: int = GRAIN_QA8_GROUP_SIZE) -> Qa8Layout:
+    """Validate PQA8 (two-level progressive UINT4 -> INT8) geometry (`group_size` 64 or 128)."""
+    if group_size not in (64, 128):
+        raise ValueError(f"PQA8 group_size must be 64 or 128, got {group_size}")
+    if rows <= 0:
+        raise ValueError(f"rows must be positive, got {rows}")
+    if k <= 0 or (k % group_size) != 0:
+        raise ValueError(f"K must be a positive multiple of {group_size}, got {k}")
+    a_stride = s_elems_for_bits(k, 8)
+    b_stride = s_elems_for_bits(k, 4)
+    return Qa8Layout(
+        k=k,
+        rows=rows,
+        group_size=group_size,
+        num_groups=k // group_size,
+        a_stride_elems=a_stride,
+        b_stride_elems=b_stride,
+        b_row_bytes=b_stride // 2,
+    )
+
+
 def preprocess_msl(rel_or_abs_path: str | Path) -> str:
     """Recursively inline `#include "grain/..."` headers into a standalone MSL 4.1 string."""
     p = Path(rel_or_abs_path)
@@ -219,6 +240,34 @@ def pack_qa8_params(
     if k % group_size != 0:
         raise ValueError(f"K ({k}) must be divisible by group_size ({group_size})")
     spec = ABI_STRUCTS["GrainQa8Params"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        n,
+        k,
+        a_stride,
+        b_stride,
+        c_stride,
+        group_size,
+        k // group_size,
+    )
+
+
+def pack_pqa8_params(
+    m: int,
+    n: int,
+    k: int,
+    a_stride: int,
+    b_stride: int,
+    c_stride: int,
+    group_size: int = GRAIN_QA8_GROUP_SIZE,
+) -> bytes:
+    """Pack `GrainPqa8Params` matching `include/grain/abi/linear.h`."""
+    if group_size not in (64, 128):
+        raise ValueError(f"PQA8 group_size must be 64 or 128, got {group_size}")
+    if k % group_size != 0:
+        raise ValueError(f"K ({k}) must be divisible by group_size ({group_size})")
+    spec = ABI_STRUCTS["GrainPqa8Params"]
     return struct.pack(
         spec.struct_format,
         m,

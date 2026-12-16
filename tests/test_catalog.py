@@ -24,6 +24,7 @@ from grain.specialize import (
     pack_paged_extend_params,
     pack_penalty_hist_params,
     pack_philox_sample_params,
+    pack_pqa8_params,
     pack_qa8_params,
     pack_qk_norm_rope_params,
     pack_qmv_params,
@@ -35,6 +36,7 @@ from grain.specialize import (
     s_elems_for_bits,
     scale_stride_ue8m0,
     validate_mx_tensor_layout,
+    validate_pqa8_layout,
     validate_qa8_layout,
 )
 from grain.tuning_space import (
@@ -69,9 +71,9 @@ def test_leaf_repo_zero_forbidden_imports() -> None:
 
 def test_all_catalog_kernels_and_entry_points_exist() -> None:
     """Every catalog entry maps to an existing `.metal` file containing every entry point."""
-    assert len(KERNEL_CATALOG) == 30
-    assert len(list_entry_points()) == 77
-    assert len(ABI_STRUCTS) == 21
+    assert len(KERNEL_CATALOG) == 36
+    assert len(list_entry_points()) == 100
+    assert len(ABI_STRUCTS) == 22
 
     for name, spec in KERNEL_CATALOG.items():
         path = kernel_path(name)
@@ -126,6 +128,23 @@ def test_mx_and_qa8_validation_rejects_bad_geometry() -> None:
     with pytest.raises(ValueError, match="multiple of 64"):
         validate_qa8_layout(k=2848, rows=64)
 
+    pqa8_g64 = validate_pqa8_layout(k=2880, rows=4096, group_size=64)
+    assert pqa8_g64.num_groups == 45
+    assert pqa8_g64.a_stride_elems == 2944
+    assert pqa8_g64.b_stride_elems == 3072
+    assert pqa8_g64.b_row_bytes == 1536
+
+    pqa8_g128 = validate_pqa8_layout(k=4096, rows=4096, group_size=128)
+    assert pqa8_g128.num_groups == 32
+    assert pqa8_g128.a_stride_elems == 4096
+    assert pqa8_g128.b_stride_elems == 4096
+    assert pqa8_g128.b_row_bytes == 2048
+
+    with pytest.raises(ValueError, match="64 or 128"):
+        validate_pqa8_layout(k=256, rows=64, group_size=32)
+    with pytest.raises(ValueError, match="multiple of 128"):
+        validate_pqa8_layout(k=2880, rows=64, group_size=128)
+
 
 def test_abi_struct_packing_matches_c_headers() -> None:
     """Verify exact packed byte sizes and field layouts against all `include/grain/abi/*.h` headers."""
@@ -148,6 +167,14 @@ def test_abi_struct_packing_matches_c_headers() -> None:
     b_qa8 = pack_qa8_params(64, 4096, 2880, 2944, 3072, 4096, 64)
     assert len(b_qa8) == 32
     assert struct.unpack("<8I", b_qa8) == (64, 4096, 2880, 2944, 3072, 4096, 64, 45)
+
+    b_pqa8 = pack_pqa8_params(64, 4096, 2880, 2944, 3072, 4096, 64)
+    assert len(b_pqa8) == 32
+    assert struct.unpack("<8I", b_pqa8) == (64, 4096, 2880, 2944, 3072, 4096, 64, 45)
+
+    b_pqa8_128 = pack_pqa8_params(64, 4096, 4096, 4096, 4096, 4096, 128)
+    assert len(b_pqa8_128) == 32
+    assert struct.unpack("<8I", b_pqa8_128) == (64, 4096, 4096, 4096, 4096, 4096, 128, 32)
 
     b_prep = pack_act_prep_params(64, 2880, 2880, 3072, 96, 32)
     assert len(b_prep) == 32
@@ -203,6 +230,8 @@ def test_tuning_space_and_dispatch_geometry() -> None:
 
     qmv_cfgs = candidate_configs("qmv4_mxfp4", m=17, n=129, k=2880)
     assert len(qmv_cfgs) == 4
+    assert len(candidate_configs("qmv4_pqa8", m=17, n=129, k=2880)) == 4
+    assert len(candidate_configs("qmv8_int8", m=17, n=129, k=2880)) == 4
     assert select_qmv_bm(1) == 1
     assert select_qmv_bm(2) == 2
     assert select_qmv_bm(4) == 4

@@ -324,6 +324,105 @@ inline void generate_qa8_weights(Rng& rng,
     }
 }
 
+// Generates per-channel symmetric INT8 weights (NT [N, S_elems] with S_elems = align_up(K, 128)).
+inline void generate_w8a8_weights(Rng& rng,
+                                  uint32_t N,
+                                  uint32_t K,
+                                  int8_t* dst_q,
+                                  float* dst_scale,
+                                  std::vector<double>* ref_w_f64 = nullptr) {
+    const uint32_t S_elems = grain_s_elems_8bit(K);
+    std::memset(dst_q, 0, static_cast<size_t>(N) * S_elems);
+    if (ref_w_f64) {
+        ref_w_f64->assign(static_cast<size_t>(N) * K, 0.0);
+    }
+    for (uint32_t n = 0; n < N; ++n) {
+        const float sc = 0.005f + 0.03f * std::fabs(rng.uniform_pm1());
+        dst_scale[n] = sc;
+        int8_t* row = dst_q + static_cast<size_t>(n) * S_elems;
+        for (uint32_t k = 0; k < K; ++k) {
+            const int8_t q = static_cast<int8_t>(rng.uniform_int(-127, 127));
+            row[k] = q;
+            if (ref_w_f64) {
+                (*ref_w_f64)[static_cast<size_t>(n) * K + k] =
+                    static_cast<double>(q) * static_cast<double>(sc);
+            }
+        }
+    }
+}
+
+// Generates QServe two-level progressive PQA8 weights (UINT4 nibbles, per-channel FP32 s1,
+// per-group UINT8 s2/z2) such that w_i8 = (q_u4 - z2) * s2 is strictly within [-119, 119].
+// Deliberately exercises extreme [-119, +119] values and asymmetric z2 in [0..15] to test
+// exact modular Z/256Z unpack arithmetic without overflow.
+inline void generate_pqa8_weights(Rng& rng,
+                                  uint32_t N,
+                                  uint32_t K,
+                                  uint32_t group_size,
+                                  uint8_t* dst_u4,
+                                  float* dst_s1,
+                                  uint8_t* dst_s2,
+                                  uint8_t* dst_z2,
+                                  std::vector<int8_t>* ref_wi8 = nullptr,
+                                  std::vector<double>* ref_w_f64 = nullptr) {
+    const uint32_t S_elems = grain_s_elems_4bit(K);
+    const uint32_t row_bytes = S_elems / 2u;
+    const uint32_t num_groups = K / group_size;
+    std::memset(dst_u4, 0, static_cast<size_t>(N) * row_bytes);
+    if (ref_wi8) {
+        ref_wi8->assign(static_cast<size_t>(N) * K, 0);
+    }
+    if (ref_w_f64) {
+        ref_w_f64->assign(static_cast<size_t>(N) * K, 0.0);
+    }
+
+    for (uint32_t n = 0; n < N; ++n) {
+        const float s1 = 0.004f + 0.025f * std::fabs(rng.uniform_pm1());
+        dst_s1[n] = s1;
+        for (uint32_t g = 0; g < num_groups; ++g) {
+            int z2 = 0;
+            int s2 = 1;
+            if (g == 0u && (n & 1u) == 0u) {
+                // Force exact +/-119 boundary test: (1 - 8) * 17 = -119, (15 - 8) * 17 = +119
+                // Note: 15 * 17 = 255, 8 * 17 = 136 -> stresses Z/256Z modular wraparound!
+                z2 = 8;
+                s2 = 17;
+            } else {
+                z2 = rng.uniform_int(0, 15);
+                s2 = rng.uniform_int(1, 16);
+            }
+            dst_s2[static_cast<size_t>(n) * num_groups + g] = static_cast<uint8_t>(s2);
+            dst_z2[static_cast<size_t>(n) * num_groups + g] = static_cast<uint8_t>(z2);
+
+            const int max_delta = 119 / s2;
+            const int lo_q = std::max(0, z2 - max_delta);
+            const int hi_q = std::min(15, z2 + max_delta);
+
+            uint8_t* dst_row = dst_u4 + static_cast<size_t>(n) * row_bytes + (g * group_size) / 2u;
+            for (uint32_t j = 0; j < group_size; j += 2u) {
+                int q0 = rng.uniform_int(lo_q, hi_q);
+                int q1 = rng.uniform_int(lo_q, hi_q);
+                if (g == 0u && j == 0u && (n & 1u) == 0u) {
+                    q0 = lo_q; // -119
+                    q1 = hi_q; // +119
+                }
+                dst_row[j / 2u] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4u));
+                const int8_t w0 = static_cast<int8_t>((q0 - z2) * s2);
+                const int8_t w1 = static_cast<int8_t>((q1 - z2) * s2);
+                const size_t k0 = static_cast<size_t>(n) * K + g * group_size + j;
+                if (ref_wi8) {
+                    (*ref_wi8)[k0] = w0;
+                    (*ref_wi8)[k0 + 1u] = w1;
+                }
+                if (ref_w_f64) {
+                    (*ref_w_f64)[k0] = static_cast<double>(w0) * static_cast<double>(s1);
+                    (*ref_w_f64)[k0 + 1u] = static_cast<double>(w1) * static_cast<double>(s1);
+                }
+            }
+        }
+    }
+}
+
 // Decode packed MXFP4 buffer produced by GPU act_pack_mxfp4 back to FP64
 inline void decode_mxfp4_buffer(const uint8_t* data,
                                 const uint8_t* scales,
