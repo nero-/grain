@@ -135,3 +135,89 @@ using namespace metal;
         }
     }
 }
+
+// Block-16 4o6kv (E2M1 + E4M3 4-or-6 L1-MAE) paged KV-write:
+// Quantizes BF16 K, V [M, H_kv, D] (requiring D % 16 == 0, supporting D=128, D=256, etc.)
+// into contiguous per-head physical records of size `head_bytes = (D/2) + (D/16) = 9*(D/16)`:
+//   Bytes [0 .. D/2):        packed E2M1 nibbles (low nibble = even d, high nibble = odd d)
+//   Bytes [D/2 .. head_bytes): D/16 non-negative E4M3 scale bytes (never 0x7F/0xFF NaN).
+// Supports negative slot_mapping suppression and configurable global k_scale/v_scale (default 1.0).
+//
+// Dispatch:
+//   threadgroupsPerGrid   = (num_kv_heads, M, 1)
+//   threadsPerThreadgroup = (128, 1, 1)
+[[kernel]] void paged_kv_write_4o6(
+    device const bfloat* K_in         [[buffer(0)]],
+    device const bfloat* V_in         [[buffer(1)]],
+    device const int* slot_mapping    [[buffer(2)]],
+    device uchar* K_cache             [[buffer(3)]],
+    device uchar* V_cache             [[buffer(4)]],
+    constant GrainKvWriteParams& p    [[buffer(5)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]])
+{
+    const uint hkv = tgid.x;
+    const uint m = tgid.y;
+    const uint D = p.head_dim;
+    if (m >= p.M || hkv >= p.num_kv_heads || p.page_tokens == 0u || D == 0u || (D & 15u) != 0u) {
+        return;
+    }
+
+    const int slot = slot_mapping[m];
+    if (slot < 0) {
+        return;
+    }
+
+    const uint uslot = uint(slot);
+    const uint phys_page = uslot / p.page_tokens;
+    const uint page_off = uslot % p.page_tokens;
+    if (phys_page >= p.num_pages) {
+        return;
+    }
+
+    const uint num_blocks = D >> 4u;
+    const uint data_bytes = D >> 1u;
+    const uint head_bytes = grain_4o6kv_head_bytes(D);
+    const bool aligned8 = ((head_bytes & 7u) == 0u);
+    const ulong rec_base = grain_4o6kv_record_base(
+        phys_page, p.page_tokens, page_off, p.num_kv_heads, hkv, D);
+
+    const ulong k_src = grain_offset_2d(m, p.k_stride, hkv * D);
+    const ulong v_src = grain_offset_2d(m, p.v_stride, hkv * D);
+
+    const float inv_ks = (p.k_scale > 0.0f) ? (1.0f / p.k_scale) : 1.0f;
+    const float inv_vs = (p.v_scale > 0.0f) ? (1.0f / p.v_scale) : 1.0f;
+
+    // Parallelize K blocks [0..num_blocks) and V blocks [num_blocks..2*num_blocks) across threads.
+    // D=128 -> 16 active lanes (1 simdgroup); D=256 -> 32 active lanes (full simdgroup).
+    const uint total_blocks = num_blocks * 2u;
+    for (uint bi = tid; bi < total_blocks; bi += 128u) {
+        const bool is_v = (bi >= num_blocks);
+        const uint blk = is_v ? (bi - num_blocks) : bi;
+        const uint d0 = blk * 16u;
+        const device bfloat* src = is_v ? (V_in + v_src + d0) : (K_in + k_src + d0);
+        const float inv_s = is_v ? inv_vs : inv_ks;
+        device uchar* dst_rec = (is_v ? V_cache : K_cache) + rec_base;
+
+        float x[16];
+        GRAIN_UNROLL_FULL
+        for (uint j = 0; j < 16u; ++j) {
+            x[j] = float(src[j]) * inv_s;
+        }
+
+        ulong data_u64 = 0ull;
+        uchar scale_byte = uchar(0u);
+        grain_pack_4o6_block16(x, data_u64, scale_byte);
+
+        const uint data_off = blk * 8u;
+        if (aligned8) {
+            *reinterpret_cast<device ulong*>(dst_rec + data_off) = data_u64;
+        } else {
+            GRAIN_UNROLL_FULL
+            for (uint i = 0; i < 8u; ++i) {
+                dst_rec[data_off + i] = uchar((data_u64 >> (i * 8u)) & 0xFFull);
+            }
+        }
+        dst_rec[data_bytes + blk] = scale_byte;
+    }
+}

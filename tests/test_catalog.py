@@ -72,8 +72,12 @@ def test_leaf_repo_zero_forbidden_imports() -> None:
 def test_all_catalog_kernels_and_entry_points_exist() -> None:
     """Every catalog entry maps to an existing `.metal` file containing every entry point."""
     assert len(KERNEL_CATALOG) == 36
-    assert len(list_entry_points()) == 100
+    assert len(list_entry_points()) == 104
     assert len(ABI_STRUCTS) == 22
+
+    all_eps = set(list_entry_points())
+    for ep in ("paged_kv_write_4o6", "paged_decode_4o6", "paged_extend_4o6", "flash_prefill_nax_4o6"):
+        assert ep in all_eps, f"Expected 4o6kv entry point {ep!r} in catalog"
 
     for name, spec in KERNEL_CATALOG.items():
         path = kernel_path(name)

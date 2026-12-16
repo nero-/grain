@@ -10,9 +10,9 @@ COMMON_HDR := harness/grain_metal4.h harness/grain_ref.h harness/grain_m1_gate.h
 	include/grain/abi/attention.h include/grain/abi/state.h \
 	include/grain/abi/sampling.h
 
-.PHONY: all clean gate smoke-bw smoke-roofline smoke-w1
+.PHONY: all clean gate smoke-bw smoke-roofline smoke-w1 smoke-w2
 
-all: $(BUILD_DIR)/grain_gate $(BUILD_DIR)/m0_bandwidth $(BUILD_DIR)/m0_matmul_roofline $(BUILD_DIR)/w1_pqa8_roofline
+all: $(BUILD_DIR)/grain_gate $(BUILD_DIR)/m0_bandwidth $(BUILD_DIR)/m0_matmul_roofline $(BUILD_DIR)/w1_pqa8_roofline $(BUILD_DIR)/w2_4o6kv_bench
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -29,6 +29,9 @@ $(BUILD_DIR)/m0_matmul_roofline: benchmarks/m0_matmul_roofline.mm $(COMMON_SRC) 
 $(BUILD_DIR)/w1_pqa8_roofline: benchmarks/w1_pqa8_roofline.mm $(COMMON_SRC) $(COMMON_HDR) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) benchmarks/w1_pqa8_roofline.mm $(COMMON_SRC) $(LDFLAGS) -o $@
 
+$(BUILD_DIR)/w2_4o6kv_bench: benchmarks/w2_4o6kv_bench.mm $(COMMON_SRC) $(COMMON_HDR) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) benchmarks/w2_4o6kv_bench.mm $(COMMON_SRC) $(LDFLAGS) -o $@
+
 gate: $(BUILD_DIR)/grain_gate
 	./$(BUILD_DIR)/grain_gate
 
@@ -40,6 +43,9 @@ smoke-roofline: $(BUILD_DIR)/m0_matmul_roofline
 
 smoke-w1: $(BUILD_DIR)/w1_pqa8_roofline
 	./$(BUILD_DIR)/w1_pqa8_roofline --quick
+
+smoke-w2: $(BUILD_DIR)/w2_4o6kv_bench
+	./$(BUILD_DIR)/w2_4o6kv_bench --quick
 
 clean:
 	rm -rf $(BUILD_DIR)

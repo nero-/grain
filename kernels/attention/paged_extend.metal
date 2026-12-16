@@ -262,3 +262,299 @@ template [[host_name("paged_extend_fp8")]] kernel void paged_extend_impl<true>(
     device const bfloat*, device const uchar*, device const uchar*,
     device const int*, device const int*, device const int*, device const int*,
     device bfloat*, constant GrainPagedExtendParams&, uint2, uint, uint, uint);
+
+// Ragged / Chunk-Tile Paged GQA Extend directly over block-16 4o6kv KV planes!
+// Zero KV gather, zero LUT, reads 4o6kv directly in registers across dynamic q_len/kv_len
+// causal masking, supporting BOTH GQA >= 4 and GQA < 4, and BOTH D=128 and D=256 (any D%16==0, D<=256).
+//
+// Dispatch:
+//   threadgroupsPerGrid   = (div_ceil(num_q_heads, 4), M, 1)
+//   threadsPerThreadgroup = (128, 1, 1)
+[[kernel]] void paged_extend_4o6(
+    device const bfloat* Q                 [[buffer(0)]],
+    device const uchar* K_cache_raw        [[buffer(1)]],
+    device const uchar* V_cache_raw        [[buffer(2)]],
+    device const int* block_tables         [[buffer(3)]],
+    device const int* seq_lens             [[buffer(4)]],
+    device const int* req_idx              [[buffer(5)]], // [M] request index b (<0 inactive)
+    device const int* q_pos                [[buffer(6)]], // [M] causal position of row (<0 inactive)
+    device bfloat* O                       [[buffer(7)]],
+    constant GrainPagedExtendParams& p     [[buffer(8)]],
+    uint2 tgid                             [[threadgroup_position_in_grid]],
+    uint simd_id                           [[simdgroup_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    const uint hq = tgid.x * 4u + simd_id;
+    const uint row = tgid.y;
+    const uint D = p.head_dim;
+    if (row >= p.M || hq >= p.num_q_heads) {
+        return;
+    }
+
+    const ulong o_base = grain_offset_2d(row, p.o_stride, hq * D);
+    const int req_i = req_idx[row];
+    const int pos_i = q_pos[row];
+    const bool row_valid = (req_i >= 0) && (uint(req_i) < p.B) && (pos_i >= 0) &&
+                           (p.page_tokens > 0u) && (D > 0u) && ((D & 15u) == 0u);
+    const int slen_i = row_valid ? seq_lens[uint(req_i)] : 0;
+    const uint kv_limit = (row_valid && slen_i > 0) ? min(uint(pos_i) + 1u, uint(slen_i)) : 0u;
+
+    if (kv_limit == 0u) {
+        for (uint d = lane; d < D; d += 32u) {
+            O[o_base + d] = bfloat(0.0f);
+        }
+        return;
+    }
+
+    const uint b = uint(req_i);
+    const uint gqa = p.num_q_heads / p.num_kv_heads;
+    const uint hkv = hq / gqa;
+    const ulong q_base = grain_offset_2d(row, p.q_stride, hq * D);
+
+    const float k_sc_global = (p.k_scale > 0.0f) ? p.k_scale : 1.0f;
+    const float v_sc_global = (p.v_scale > 0.0f) ? p.v_scale : 1.0f;
+    const float scale_log2 = p.sm_scale * GRAIN_LOG2E * k_sc_global;
+
+    const uint data_bytes = D >> 1u;
+    const uint head_bytes = grain_4o6kv_head_bytes(D);
+    const ulong tok_stride_bytes = ulong(p.num_kv_heads) * ulong(head_bytes);
+    const ulong bt_base = grain_offset_2d(b, p.max_pages_per_seq, 0u);
+    const uint pt = p.page_tokens;
+    const uint page_end = (kv_limit - 1u) / pt;
+
+    if (D == 128u) {
+        const uint d0 = lane * 4u;
+        const uint data_off = lane * 2u;
+        const uint scale_off = 64u + (lane >> 2u);
+        const float4 q_reg = float4(
+            float(Q[q_base + d0]),
+            float(Q[q_base + d0 + 1u]),
+            float(Q[q_base + d0 + 2u]),
+            float(Q[q_base + d0 + 3u]));
+
+        float m_max = -INFINITY;
+        float l_sum = 0.0f;
+        float4 o_acc = float4(0.0f);
+
+        for (uint page_idx = 0u; page_idx <= page_end; ++page_idx) {
+            const int phys_page = block_tables[bt_base + page_idx];
+            if (phys_page < 0 || uint(phys_page) >= p.num_pages) {
+                continue;
+            }
+            const uint off_end = (page_idx == page_end) ? (kv_limit - page_idx * pt) : pt;
+            ulong rec_base = grain_4o6kv_record_base(
+                uint(phys_page), pt, 0u, p.num_kv_heads, hkv, 128u);
+
+            for (uint off = 0u; off < off_end; ++off, rec_base += tok_stride_bytes) {
+                const device uchar* k_rec = K_cache_raw + rec_base;
+                const uint k_u16 = uint(*reinterpret_cast<device const ushort*>(k_rec + data_off));
+                const float k_sc = grain_fp8_e4m3_nonneg_to_float_x16384(k_rec[scale_off]);
+                const float score_log2 = simd_sum(dot(q_reg, grain_fp4_4_scaled_f32(k_u16)) * k_sc) * scale_log2;
+
+                const float m_new = max(m_max, score_log2);
+                const float alpha = (m_max == -INFINITY) ? 0.0f : exp2(m_max - m_new);
+                const float p_val = exp2(score_log2 - m_new);
+                l_sum = fma(l_sum, alpha, p_val);
+
+                const device uchar* v_rec = V_cache_raw + rec_base;
+                const uint v_u16 = uint(*reinterpret_cast<device const ushort*>(v_rec + data_off));
+                const float p_vs = p_val * grain_fp8_e4m3_nonneg_to_float_x16384(v_rec[scale_off]);
+                o_acc = fma(o_acc, float4(alpha), float4(p_vs) * grain_fp4_4_scaled_f32(v_u16));
+                m_max = m_new;
+            }
+        }
+
+        const float inv_l = (l_sum > 0.0f) ? (v_sc_global / l_sum) : 0.0f;
+        o_acc *= inv_l;
+        O[o_base + d0]      = bfloat(o_acc.x);
+        O[o_base + d0 + 1u] = bfloat(o_acc.y);
+        O[o_base + d0 + 2u] = bfloat(o_acc.z);
+        O[o_base + d0 + 3u] = bfloat(o_acc.w);
+    } else if (D == 256u) {
+        const uint d0 = lane * 8u;
+        const uint d1 = d0 + 4u;
+        const uint data_off = lane * 4u;
+        const uint scale_off = 128u + (lane >> 1u);
+        const float4 q0 = float4(
+            float(Q[q_base + d0]), float(Q[q_base + d0 + 1u]),
+            float(Q[q_base + d0 + 2u]), float(Q[q_base + d0 + 3u]));
+        const float4 q1 = float4(
+            float(Q[q_base + d1]), float(Q[q_base + d1 + 1u]),
+            float(Q[q_base + d1 + 2u]), float(Q[q_base + d1 + 3u]));
+
+        float m_max = -INFINITY;
+        float l_sum = 0.0f;
+        float4 o0 = float4(0.0f);
+        float4 o1 = float4(0.0f);
+
+        for (uint page_idx = 0u; page_idx <= page_end; ++page_idx) {
+            const int phys_page = block_tables[bt_base + page_idx];
+            if (phys_page < 0 || uint(phys_page) >= p.num_pages) {
+                continue;
+            }
+            const uint off_end = (page_idx == page_end) ? (kv_limit - page_idx * pt) : pt;
+            ulong rec_base = grain_4o6kv_record_base(
+                uint(phys_page), pt, 0u, p.num_kv_heads, hkv, 256u);
+
+            for (uint off = 0u; off < off_end; ++off, rec_base += tok_stride_bytes) {
+                const device uchar* k_rec = K_cache_raw + rec_base;
+                const uint k_u32 = *reinterpret_cast<device const uint*>(k_rec + data_off);
+                const float k_sc = grain_fp8_e4m3_nonneg_to_float_x16384(k_rec[scale_off]);
+                const float partial_dot =
+                    (dot(q0, grain_fp4_4_scaled_f32(k_u32)) +
+                     dot(q1, grain_fp4_4_scaled_f32(k_u32 >> 16u))) * k_sc;
+                const float score_log2 = simd_sum(partial_dot) * scale_log2;
+
+                const float m_new = max(m_max, score_log2);
+                const float alpha = (m_max == -INFINITY) ? 0.0f : exp2(m_max - m_new);
+                const float p_val = exp2(score_log2 - m_new);
+                l_sum = fma(l_sum, alpha, p_val);
+
+                const device uchar* v_rec = V_cache_raw + rec_base;
+                const uint v_u32 = *reinterpret_cast<device const uint*>(v_rec + data_off);
+                const float p_vs = p_val * grain_fp8_e4m3_nonneg_to_float_x16384(v_rec[scale_off]);
+                o0 = fma(o0, float4(alpha), float4(p_vs) * grain_fp4_4_scaled_f32(v_u32));
+                o1 = fma(o1, float4(alpha), float4(p_vs) * grain_fp4_4_scaled_f32(v_u32 >> 16u));
+                m_max = m_new;
+            }
+        }
+
+        const float inv_l = (l_sum > 0.0f) ? (v_sc_global / l_sum) : 0.0f;
+        o0 *= inv_l;
+        o1 *= inv_l;
+        O[o_base + d0]      = bfloat(o0.x);
+        O[o_base + d0 + 1u] = bfloat(o0.y);
+        O[o_base + d0 + 2u] = bfloat(o0.z);
+        O[o_base + d0 + 3u] = bfloat(o0.w);
+        O[o_base + d1]      = bfloat(o1.x);
+        O[o_base + d1 + 1u] = bfloat(o1.y);
+        O[o_base + d1 + 2u] = bfloat(o1.z);
+        O[o_base + d1 + 3u] = bfloat(o1.w);
+    } else if (D < 128u) {
+        const uint d0 = lane * 4u;
+        const bool active_lane = (d0 < D);
+        const uint data_off = lane * 2u;
+        const uint scale_off = data_bytes + (lane >> 2u);
+        float4 q_reg = float4(0.0f);
+        if (active_lane) {
+            q_reg = float4(float(Q[q_base + d0]), float(Q[q_base + d0 + 1u]),
+                           float(Q[q_base + d0 + 2u]), float(Q[q_base + d0 + 3u]));
+        }
+
+        float m_max = -INFINITY;
+        float l_sum = 0.0f;
+        float4 o_acc = float4(0.0f);
+
+        for (uint page_idx = 0u; page_idx <= page_end; ++page_idx) {
+            const int phys_page = block_tables[bt_base + page_idx];
+            if (phys_page < 0 || uint(phys_page) >= p.num_pages) {
+                continue;
+            }
+            const uint off_end = (page_idx == page_end) ? (kv_limit - page_idx * pt) : pt;
+            ulong rec_base = grain_4o6kv_record_base(
+                uint(phys_page), pt, 0u, p.num_kv_heads, hkv, D);
+
+            for (uint off = 0u; off < off_end; ++off, rec_base += tok_stride_bytes) {
+                float partial_dot = 0.0f;
+                if (active_lane) {
+                    const device uchar* k_rec = K_cache_raw + rec_base;
+                    const uint k_u16 = uint(k_rec[data_off]) | (uint(k_rec[data_off + 1u]) << 8u);
+                    const float k_sc = grain_fp8_e4m3_nonneg_to_float_x16384(k_rec[scale_off]);
+                    partial_dot = dot(q_reg, grain_fp4_4_scaled_f32(k_u16)) * k_sc;
+                }
+                const float score_log2 = simd_sum(partial_dot) * scale_log2;
+
+                const float m_new = max(m_max, score_log2);
+                const float alpha = (m_max == -INFINITY) ? 0.0f : exp2(m_max - m_new);
+                const float p_val = exp2(score_log2 - m_new);
+                l_sum = fma(l_sum, alpha, p_val);
+
+                if (active_lane) {
+                    const device uchar* v_rec = V_cache_raw + rec_base;
+                    const uint v_u16 = uint(v_rec[data_off]) | (uint(v_rec[data_off + 1u]) << 8u);
+                    const float p_vs = p_val * grain_fp8_e4m3_nonneg_to_float_x16384(v_rec[scale_off]);
+                    o_acc = fma(o_acc, float4(alpha), float4(p_vs) * grain_fp4_4_scaled_f32(v_u16));
+                }
+                m_max = m_new;
+            }
+        }
+
+        if (active_lane) {
+            const float inv_l = (l_sum > 0.0f) ? (v_sc_global / l_sum) : 0.0f;
+            o_acc *= inv_l;
+            O[o_base + d0]      = bfloat(o_acc.x);
+            O[o_base + d0 + 1u] = bfloat(o_acc.y);
+            O[o_base + d0 + 2u] = bfloat(o_acc.z);
+            O[o_base + d0 + 3u] = bfloat(o_acc.w);
+        }
+    } else {
+        const uint d0 = lane * 8u;
+        const uint d1 = d0 + 4u;
+        const bool active_lane = (d0 < D);
+        const uint data_off = lane * 4u;
+        const uint scale_off = data_bytes + (lane >> 1u);
+        float4 q0 = float4(0.0f), q1 = float4(0.0f);
+        if (active_lane) {
+            q0 = float4(float(Q[q_base + d0]), float(Q[q_base + d0 + 1u]),
+                        float(Q[q_base + d0 + 2u]), float(Q[q_base + d0 + 3u]));
+            q1 = float4(float(Q[q_base + d1]), float(Q[q_base + d1 + 1u]),
+                        float(Q[q_base + d1 + 2u]), float(Q[q_base + d1 + 3u]));
+        }
+
+        float m_max = -INFINITY;
+        float l_sum = 0.0f;
+        float4 o0 = float4(0.0f), o1 = float4(0.0f);
+
+        for (uint page_idx = 0u; page_idx <= page_end; ++page_idx) {
+            const int phys_page = block_tables[bt_base + page_idx];
+            if (phys_page < 0 || uint(phys_page) >= p.num_pages) {
+                continue;
+            }
+            const uint off_end = (page_idx == page_end) ? (kv_limit - page_idx * pt) : pt;
+            ulong rec_base = grain_4o6kv_record_base(
+                uint(phys_page), pt, 0u, p.num_kv_heads, hkv, D);
+
+            for (uint off = 0u; off < off_end; ++off, rec_base += tok_stride_bytes) {
+                float partial_dot = 0.0f;
+                if (active_lane) {
+                    const device uchar* k_rec = K_cache_raw + rec_base;
+                    const uint k_u32 = uint(k_rec[data_off]) | (uint(k_rec[data_off + 1u]) << 8u) |
+                                       (uint(k_rec[data_off + 2u]) << 16u) | (uint(k_rec[data_off + 3u]) << 24u);
+                    const float k_sc = grain_fp8_e4m3_nonneg_to_float_x16384(k_rec[scale_off]);
+                    partial_dot = (dot(q0, grain_fp4_4_scaled_f32(k_u32)) +
+                                   dot(q1, grain_fp4_4_scaled_f32(k_u32 >> 16u))) * k_sc;
+                }
+                const float score_log2 = simd_sum(partial_dot) * scale_log2;
+
+                const float m_new = max(m_max, score_log2);
+                const float alpha = (m_max == -INFINITY) ? 0.0f : exp2(m_max - m_new);
+                const float p_val = exp2(score_log2 - m_new);
+                l_sum = fma(l_sum, alpha, p_val);
+
+                if (active_lane) {
+                    const device uchar* v_rec = V_cache_raw + rec_base;
+                    const uint v_u32 = uint(v_rec[data_off]) | (uint(v_rec[data_off + 1u]) << 8u) |
+                                       (uint(v_rec[data_off + 2u]) << 16u) | (uint(v_rec[data_off + 3u]) << 24u);
+                    const float p_vs = p_val * grain_fp8_e4m3_nonneg_to_float_x16384(v_rec[scale_off]);
+                    o0 = fma(o0, float4(alpha), float4(p_vs) * grain_fp4_4_scaled_f32(v_u32));
+                    o1 = fma(o1, float4(alpha), float4(p_vs) * grain_fp4_4_scaled_f32(v_u32 >> 16u));
+                }
+                m_max = m_new;
+            }
+        }
+
+        if (active_lane) {
+            const float inv_l = (l_sum > 0.0f) ? (v_sc_global / l_sum) : 0.0f;
+            o0 *= inv_l;
+            o1 *= inv_l;
+            O[o_base + d0]      = bfloat(o0.x);
+            O[o_base + d0 + 1u] = bfloat(o0.y);
+            O[o_base + d0 + 2u] = bfloat(o0.z);
+            O[o_base + d0 + 3u] = bfloat(o0.w);
+            O[o_base + d1]      = bfloat(o1.x);
+            O[o_base + d1 + 1u] = bfloat(o1.y);
+            O[o_base + d1 + 2u] = bfloat(o1.z);
+            O[o_base + d1 + 3u] = bfloat(o1.w);
+        }
+    }
+}

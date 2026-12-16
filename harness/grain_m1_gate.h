@@ -1037,6 +1037,782 @@ inline bool test_flash_prefill_nax(Metal4Context& ctx,
 }
 
 // ===========================================================================
+// 2B. Native Block-16 4o6kv Gates (L1-MAE, Write, Decode, Extend, Flash Prefill)
+// ===========================================================================
+
+// Helper: poison active BF16 buffer with 0x7FC0_DEAD (NaN) and guard tail with 0xA5.
+inline void poison_bf16_with_guard(void* ptr, size_t active_bf16_elems) {
+    const size_t active_bytes = active_bf16_elems * sizeof(uint16_t);
+    poison_f32(ptr, active_bytes / sizeof(uint32_t));
+    if ((active_bytes % sizeof(uint32_t)) != 0u) {
+        static_cast<uint16_t*>(ptr)[active_bf16_elems - 1u] = 0x7FC0u;
+    }
+    poison_bytes(static_cast<uint8_t*>(ptr) + active_bytes, kGuardBytes);
+}
+
+inline bool test_4o6kv_l1_mae_superiority(GateStatsView stats) {
+    Rng rng(406001ull);
+    auto next_u01 = [&]() -> double {
+        uint64_t u = rng.next_u64() >> 11; // 53 bits
+        return (static_cast<double>(u) + 0.5) / static_cast<double>(1ull << 53);
+    };
+    constexpr uint32_t kBlocks = 4096u;
+    constexpr double kPi = 3.14159265358979323846;
+
+    auto run_dist = [&](const char* name, bool laplacian) -> bool {
+        double sum_mae_4o6 = 0.0;
+        double sum_mae_div6 = 0.0;
+        uint32_t count_four = 0u;
+        uint32_t nan_scales = 0u;
+        float x16[16];
+        uint8_t d8[8];
+        uint8_t sc = 0u;
+
+        for (uint32_t b = 0; b < kBlocks; ++b) {
+            for (uint32_t j = 0; j < 16u; j += 2u) {
+                if (!laplacian) {
+                    // Box-Muller N(0, 1)
+                    double u1 = std::max(1e-12, next_u01());
+                    double u2 = next_u01();
+                    double r = std::sqrt(-2.0 * std::log(u1));
+                    double theta = 2.0 * kPi * u2;
+                    x16[j] = bf16_to_float(float_to_bf16(static_cast<float>(r * std::cos(theta))));
+                    x16[j + 1u] = bf16_to_float(float_to_bf16(static_cast<float>(r * std::sin(theta))));
+                } else {
+                    // Laplace(0, 1) via inverse CDF
+                    for (uint32_t k = 0; k < 2u; ++k) {
+                        double u = next_u01() - 0.5;
+                        double sgn = (u < 0.0) ? -1.0 : 1.0;
+                        double v = -sgn * std::log(std::max(1e-12, 1.0 - 2.0 * std::fabs(u)));
+                        x16[j + k] = bf16_to_float(float_to_bf16(static_cast<float>(v)));
+                    }
+                }
+            }
+            bool picked4 = false;
+            sum_mae_4o6 += pack_4o6kv_block16(x16, d8, sc, nullptr, &picked4);
+            if (picked4) ++count_four;
+            if ((sc & 0x7Fu) == 0x7Fu) ++nan_scales;
+            uint8_t sc6 = 0u;
+            sum_mae_div6 += pack_fp4_div6_block16(x16, d8, sc6, nullptr);
+        }
+
+        const double mae_4o6 = sum_mae_4o6 / static_cast<double>(kBlocks * 16u);
+        const double mae_div6 = sum_mae_div6 / static_cast<double>(kBlocks * 16u);
+        const double red_pct = (mae_div6 > 0.0) ? (100.0 * (mae_div6 - mae_4o6) / mae_div6) : 0.0;
+        const bool ok = (nan_scales == 0u) && (mae_4o6 < mae_div6) && (count_four > 0u);
+        std::printf("[%s] 4o6kv L1-MAE (%s, %u blocks): 4o6=%.6f vs div6=%.6f (-%.2f%%, picked4=%u/%u)\n",
+                    ok ? "PASS" : "FAIL", name, kBlocks, mae_4o6, mae_div6, red_pct, count_four, kBlocks);
+        if (ok) ++stats.passed;
+        else ++stats.failed;
+        return ok;
+    };
+
+    bool ok1 = run_dist("Gaussian", false);
+    bool ok2 = run_dist("Laplacian", true);
+    return ok1 && ok2;
+}
+
+inline bool test_paged_kv_write_4o6(Metal4Context& ctx,
+                                    const std::map<std::string, id<MTLComputePipelineState>>& psos,
+                                    uint32_t Hkv,
+                                    uint32_t D,
+                                    float k_scale,
+                                    float v_scale,
+                                    GateStatsView stats) {
+    @autoreleasepool {
+        const uint32_t M = 19, page_tokens = 64, num_pages = 6;
+        const uint32_t head_bytes = grain_4o6kv_head_bytes(D);
+        const uint32_t data_bytes = D >> 1u;
+        const uint32_t num_blocks = D >> 4u;
+        const size_t total_cache_bytes = static_cast<size_t>(num_pages) * page_tokens * Hkv * head_bytes;
+        Rng rng(406100ull + D * 31u + static_cast<uint32_t>(k_scale * 1000.0f));
+
+        id<MTLBuffer> bufKin = ctx.alloc_buffer(static_cast<size_t>(M) * Hkv * D * sizeof(uint16_t));
+        id<MTLBuffer> bufVin = ctx.alloc_buffer(static_cast<size_t>(M) * Hkv * D * sizeof(uint16_t));
+        id<MTLBuffer> bufSlots = ctx.alloc_buffer(static_cast<size_t>(M) * sizeof(int32_t));
+        id<MTLBuffer> bufKcache = ctx.alloc_buffer(total_cache_bytes + kGuardBytes);
+        id<MTLBuffer> bufVcache = ctx.alloc_buffer(total_cache_bytes + kGuardBytes);
+        id<MTLBuffer> bufP = ctx.alloc_buffer(sizeof(GrainKvWriteParams));
+        ctx.commit_residency();
+
+        auto* pKin = static_cast<uint16_t*>(bufKin.contents);
+        auto* pVin = static_cast<uint16_t*>(bufVin.contents);
+        auto* pSlots = static_cast<int32_t*>(bufSlots.contents);
+        for (size_t i = 0; i < static_cast<size_t>(M) * Hkv * D; ++i) {
+            // Mix wide dynamic ranges so both Candidate 4 and Candidate 6 trigger across blocks
+            const float mag = ((i & 31u) == 0u) ? 8.0f : 1.5f;
+            pKin[i] = float_to_bf16(rng.uniform_pm1() * mag);
+            pVin[i] = float_to_bf16(rng.uniform_pm1() * mag);
+        }
+        // Edge cases on active row 0:
+        //   Block 0: exact all-zeros -> 8 zero bytes + 0x00 scale
+        for (uint32_t j = 0; j < 16u; ++j) {
+            pKin[j] = float_to_bf16(0.0f);
+            pVin[j] = float_to_bf16(0.0f);
+        }
+        //   Block 1: tiny subnormal values -> clean underflow to zero, no NaN/Inf
+        for (uint32_t j = 16u; j < 32u; ++j) {
+            pKin[j] = float_to_bf16(1e-6f * ((j & 1u) ? -1.0f : 1.0f));
+            pVin[j] = float_to_bf16(1e-6f);
+        }
+        //   Block 2: |x| = 1e5 BF16 outliers (positive & negative) -> clamped E4M3 <= 448, zero NaN!
+        pKin[32u] = float_to_bf16(1e5f);
+        pKin[33u] = float_to_bf16(-1e5f);
+        pVin[32u] = float_to_bf16(-1e5f);
+        pVin[33u] = float_to_bf16(1e5f);
+
+        std::vector<int32_t> slots = {
+            130, -1, 63, 64, -7, 320, 195, 257, -1, 0,
+            65, 191, -99, 128, 383, 5, 200, -1, 300
+        };
+        std::memcpy(pSlots, slots.data(), M * sizeof(int32_t));
+
+        poison_bytes(bufKcache.contents, total_cache_bytes + kGuardBytes);
+        poison_bytes(bufVcache.contents, total_cache_bytes + kGuardBytes);
+
+        GrainKvWriteParams params{M, Hkv, D, Hkv * D, Hkv * D, page_tokens, num_pages, 0u, k_scale, v_scale, 0u, 0u};
+        std::memcpy(bufP.contents, &params, sizeof(params));
+
+        [ctx.cmd_buf beginCommandBufferWithAllocator:ctx.allocator];
+        id<MTL4ComputeCommandEncoder> enc = [ctx.cmd_buf computeCommandEncoder];
+        [enc setComputePipelineState:psos.at("paged_kv_write_4o6")];
+        [ctx.arg_table setAddress:bufKin.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufVin.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufSlots.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufKcache.gpuAddress atIndex:3];
+        [ctx.arg_table setAddress:bufVcache.gpuAddress atIndex:4];
+        [ctx.arg_table setAddress:bufP.gpuAddress atIndex:5];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(Hkv, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [ctx.cmd_buf endCommandBuffer];
+
+        std::string err;
+        if (!ctx.submit_and_wait(err)) {
+            std::printf("[FAIL] paged_kv_write_4o6 (D=%u): %s\n", D, err.c_str());
+            ++stats.failed;
+            return false;
+        }
+
+        if (!verify_guard_bytes(bufKcache.contents, total_cache_bytes, kGuardBytes) ||
+            !verify_guard_bytes(bufVcache.contents, total_cache_bytes, kGuardBytes)) {
+            std::printf("[FAIL] paged_kv_write_4o6 (D=%u): GUARD CORRUPTED!\n", D);
+            ++stats.failed;
+            return false;
+        }
+
+        std::vector<int32_t> slot_owner(num_pages * page_tokens, -1);
+        for (uint32_t m = 0; m < M; ++m) {
+            if (slots[m] >= 0) slot_owner[static_cast<size_t>(slots[m])] = static_cast<int32_t>(m);
+        }
+
+        const auto* gotK = static_cast<const uint8_t*>(bufKcache.contents);
+        const auto* gotV = static_cast<const uint8_t*>(bufVcache.contents);
+        std::vector<uint8_t> expK(head_bytes), expV(head_bytes);
+        bool ok = true;
+
+        for (uint32_t s = 0; s < num_pages * page_tokens && ok; ++s) {
+            const size_t slot_byte_base = static_cast<size_t>(s) * Hkv * head_bytes;
+            if (slot_owner[s] < 0) {
+                for (size_t i = 0; i < static_cast<size_t>(Hkv) * head_bytes; ++i) {
+                    if (gotK[slot_byte_base + i] != POISON_BYTE || gotV[slot_byte_base + i] != POISON_BYTE) {
+                        std::printf("[FAIL] paged_kv_write_4o6 (D=%u): unwritten slot %u modified!\n", D, s);
+                        ok = false;
+                        break;
+                    }
+                }
+            } else {
+                const uint32_t m = static_cast<uint32_t>(slot_owner[s]);
+                for (uint32_t h = 0; h < Hkv && ok; ++h) {
+                    const size_t in_off = (static_cast<size_t>(m) * Hkv + h) * D;
+                    const size_t rec_off = (static_cast<size_t>(s) * Hkv + h) * head_bytes;
+                    pack_4o6kv_head(pKin + in_off, D, k_scale, expK.data(), nullptr);
+                    pack_4o6kv_head(pVin + in_off, D, v_scale, expV.data(), nullptr);
+
+                    // Verify zero E4M3 NaN (0x7F/0xFF) in any scale byte
+                    for (uint32_t b = 0; b < num_blocks; ++b) {
+                        const uint8_t ks = gotK[rec_off + data_bytes + b];
+                        const uint8_t vs = gotV[rec_off + data_bytes + b];
+                        if ((ks & 0x7Fu) == 0x7Fu || (vs & 0x7Fu) == 0x7Fu) {
+                            std::printf("[FAIL] paged_kv_write_4o6 (D=%u): E4M3 NaN scale emitted!\n", D);
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) break;
+
+                    if (std::memcmp(gotK + rec_off, expK.data(), head_bytes) != 0) {
+                        for (uint32_t i = 0; i < head_bytes; ++i) {
+                            if (gotK[rec_off + i] != expK[i]) {
+                                std::printf("[FAIL] paged_kv_write_4o6 (D=%u,ks=%.3g): K bit mismatch slot=%u h=%u byte=%u got=0x%02X exp=0x%02X\n",
+                                            D, k_scale, s, h, i, gotK[rec_off + i], expK[i]);
+                                break;
+                            }
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if (std::memcmp(gotV + rec_off, expV.data(), head_bytes) != 0) {
+                        for (uint32_t i = 0; i < head_bytes; ++i) {
+                            if (gotV[rec_off + i] != expV[i]) {
+                                std::printf("[FAIL] paged_kv_write_4o6 (D=%u,vs=%.3g): V bit mismatch slot=%u h=%u byte=%u got=0x%02X exp=0x%02X\n",
+                                            D, v_scale, s, h, i, gotV[rec_off + i], expV[i]);
+                                break;
+                            }
+                        }
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (ok) ++stats.passed;
+        else ++stats.failed;
+        return ok;
+    }
+}
+
+inline bool test_paged_decode_4o6(Metal4Context& ctx,
+                                  const std::map<std::string, id<MTLComputePipelineState>>& psos,
+                                  uint32_t Hq,
+                                  uint32_t Hkv,
+                                  uint32_t D,
+                                  uint32_t num_splits,
+                                  const std::vector<int32_t>& seq_lens,
+                                  float k_scale,
+                                  float v_scale,
+                                  GateStatsView stats) {
+    @autoreleasepool {
+        const uint32_t B = static_cast<uint32_t>(seq_lens.size());
+        const uint32_t page_tokens = 64u;
+        uint32_t max_sl = 1u;
+        for (int32_t sl : seq_lens) {
+            if (sl > 0) max_sl = std::max(max_sl, static_cast<uint32_t>(sl));
+        }
+        const uint32_t max_pages_per_seq = grain_div_ceil_u32(max_sl, page_tokens) + 1u;
+        const uint32_t num_pages = B * max_pages_per_seq + 4u;
+        const uint32_t head_bytes = grain_4o6kv_head_bytes(D);
+        const float sm_scale = 1.0f / std::sqrt(static_cast<float>(D));
+        const size_t total_slots = static_cast<size_t>(num_pages) * page_tokens;
+        const size_t cache_bytes = total_slots * Hkv * head_bytes;
+
+        Rng rng(406200ull + D * 17u + num_splits * 13u + max_sl * 7u + B * 3u);
+
+        id<MTLBuffer> bufQ = ctx.alloc_buffer(static_cast<size_t>(B) * Hq * D * sizeof(uint16_t));
+        id<MTLBuffer> bufK = ctx.alloc_buffer(cache_bytes);
+        id<MTLBuffer> bufV = ctx.alloc_buffer(cache_bytes);
+        id<MTLBuffer> bufBT = ctx.alloc_buffer(static_cast<size_t>(B) * max_pages_per_seq * sizeof(int32_t));
+        id<MTLBuffer> bufSL = ctx.alloc_buffer(static_cast<size_t>(B) * sizeof(int32_t));
+        id<MTLBuffer> bufPO = ctx.alloc_buffer(static_cast<size_t>(B) * num_splits * Hq * D * sizeof(float));
+        id<MTLBuffer> bufPLSE = ctx.alloc_buffer(static_cast<size_t>(B) * num_splits * Hq * sizeof(float));
+        id<MTLBuffer> bufO = ctx.alloc_buffer(static_cast<size_t>(B) * Hq * D * sizeof(uint16_t) + kGuardBytes);
+        id<MTLBuffer> bufP = ctx.alloc_buffer(sizeof(GrainPagedDecodeParams));
+        ctx.commit_residency();
+
+        auto* pQ = static_cast<uint16_t*>(bufQ.contents);
+        auto* pBT = static_cast<int32_t*>(bufBT.contents);
+        std::memcpy(bufSL.contents, seq_lens.data(), B * sizeof(int32_t));
+
+        std::vector<double> Q_ref(static_cast<size_t>(B) * Hq * D);
+        for (size_t i = 0; i < Q_ref.size(); ++i) {
+            pQ[i] = float_to_bf16(rng.uniform_pm1());
+            Q_ref[i] = static_cast<double>(bf16_to_float(pQ[i]));
+        }
+
+        std::vector<int32_t> perm(num_pages);
+        std::iota(perm.begin(), perm.end(), 0);
+        for (uint32_t i = num_pages - 1u; i > 0u; --i) {
+            uint32_t j = static_cast<uint32_t>(rng.next_u64() % (i + 1u));
+            std::swap(perm[i], perm[j]);
+        }
+        for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t p = 0; p < max_pages_per_seq; ++p) {
+                pBT[b * max_pages_per_seq + p] = perm[b * max_pages_per_seq + p];
+            }
+        }
+
+        std::vector<double> K_ref(total_slots * Hkv * D, 0.0);
+        std::vector<double> V_ref(total_slots * Hkv * D, 0.0);
+        poison_bytes(bufK.contents, cache_bytes);
+        poison_bytes(bufV.contents, cache_bytes);
+
+        auto* pK = static_cast<uint8_t*>(bufK.contents);
+        auto* pV = static_cast<uint8_t*>(bufV.contents);
+        std::vector<uint16_t> k_tmp(D), v_tmp(D);
+
+        for (uint32_t b = 0; b < B; ++b) {
+            const int32_t sl = seq_lens[b];
+            if (sl <= 0) continue;
+            for (uint32_t t = 0; t < static_cast<uint32_t>(sl); ++t) {
+                const int32_t phys = pBT[b * max_pages_per_seq + (t / page_tokens)];
+                const uint32_t poff = t % page_tokens;
+                const size_t slot = static_cast<size_t>(phys) * page_tokens + poff;
+                for (uint32_t h = 0; h < Hkv; ++h) {
+                    for (uint32_t d = 0; d < D; ++d) {
+                        k_tmp[d] = float_to_bf16(rng.uniform_pm1() * 1.5f);
+                        v_tmp[d] = float_to_bf16(rng.uniform_pm1() * 1.5f);
+                    }
+                    const size_t rec_off = (slot * Hkv + h) * head_bytes;
+                    const size_t ref_off = (slot * Hkv + h) * D;
+                    pack_4o6kv_head(k_tmp.data(), D, k_scale, pK + rec_off, K_ref.data() + ref_off);
+                    pack_4o6kv_head(v_tmp.data(), D, v_scale, pV + rec_off, V_ref.data() + ref_off);
+                }
+            }
+        }
+
+        // Poison ALL scratch (partial_O, partial_lse) and output with 0x7FC0_DEAD + 0xA5 guard!
+        poison_f32(bufPO.contents, static_cast<size_t>(B) * num_splits * Hq * D);
+        poison_f32(bufPLSE.contents, static_cast<size_t>(B) * num_splits * Hq);
+        poison_bf16_with_guard(bufO.contents, static_cast<size_t>(B) * Hq * D);
+
+        GrainPagedDecodeParams params{
+            B, Hq, Hkv, D, Hq * D, Hq * D, page_tokens, max_pages_per_seq,
+            num_splits, num_pages, sm_scale, k_scale, v_scale, 0u, 0u, 0u
+        };
+        std::memcpy(bufP.contents, &params, sizeof(params));
+
+        [ctx.cmd_buf beginCommandBufferWithAllocator:ctx.allocator];
+        id<MTL4ComputeCommandEncoder> enc = [ctx.cmd_buf computeCommandEncoder];
+
+        [enc setComputePipelineState:psos.at("paged_decode_4o6")];
+        [ctx.arg_table setAddress:bufQ.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufK.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufV.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufBT.gpuAddress atIndex:3];
+        [ctx.arg_table setAddress:bufSL.gpuAddress atIndex:4];
+        [ctx.arg_table setAddress:bufPO.gpuAddress atIndex:5];
+        [ctx.arg_table setAddress:bufPLSE.gpuAddress atIndex:6];
+        [ctx.arg_table setAddress:bufP.gpuAddress atIndex:7];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(grain_div_ceil_u32(Hq, 4u), num_splits, B)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc barrierAfterEncoderStages:MTLStageDispatch
+                   beforeEncoderStages:MTLStageDispatch
+                     visibilityOptions:MTL4VisibilityOptionDevice];
+
+        [enc setComputePipelineState:psos.at("paged_decode_combine")];
+        [ctx.arg_table setAddress:bufPO.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufPLSE.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufO.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufP.gpuAddress atIndex:3];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc endEncoding];
+        [ctx.cmd_buf endCommandBuffer];
+
+        std::string err;
+        if (!ctx.submit_and_wait(err)) {
+            std::printf("[FAIL] paged_decode_4o6 (D=%u,splits=%u): %s\n", D, num_splits, err.c_str());
+            ++stats.failed;
+            return false;
+        }
+
+        std::vector<double> O_ref(static_cast<size_t>(B) * Hq * D, 0.0);
+        for (uint32_t b = 0; b < B; ++b) {
+            std::vector<double> q_row(Q_ref.begin() + static_cast<size_t>(b) * Hq * D,
+                                      Q_ref.begin() + static_cast<size_t>(b + 1u) * Hq * D);
+            uint32_t sl = (seq_lens[b] > 0) ? static_cast<uint32_t>(seq_lens[b]) : 0u;
+            ref_causal_gqa_row(q_row, K_ref, V_ref, pBT + b * max_pages_per_seq,
+                               sl, Hq, Hkv, D, page_tokens, static_cast<double>(sm_scale),
+                               O_ref.data() + static_cast<size_t>(b) * Hq * D);
+        }
+        std::string lbl = "paged_decode_4o6(D=" + std::to_string(D) + ",s=" + std::to_string(num_splits) +
+                          ",maxSL=" + std::to_string(max_sl) + ")";
+        return check_bf16_vs_f64(lbl, static_cast<const uint16_t*>(bufO.contents),
+                                 O_ref.data(), B, Hq * D, Hq * D, 2e-2, 5e-3, stats);
+    }
+}
+
+inline bool test_paged_decode_d256_baseline(Metal4Context& ctx,
+                                            const std::map<std::string, id<MTLComputePipelineState>>& psos,
+                                            bool is_fp8,
+                                            uint32_t num_splits,
+                                            const std::vector<int32_t>& seq_lens,
+                                            GateStatsView stats) {
+    @autoreleasepool {
+        const uint32_t B = static_cast<uint32_t>(seq_lens.size());
+        const uint32_t Hq = 16, Hkv = 2, D = 256, page_tokens = 64;
+        const uint32_t max_pages_per_seq = 6;
+        const uint32_t num_pages = B * max_pages_per_seq + 4;
+        const float sm_scale = 1.0f / std::sqrt(static_cast<float>(D));
+        const float k_scale = is_fp8 ? 0.05f : 1.0f;
+        const float v_scale = is_fp8 ? 0.05f : 1.0f;
+        const size_t plane_elems = static_cast<size_t>(num_pages) * page_tokens * Hkv * D;
+        const size_t elem_bytes = is_fp8 ? 1u : 2u;
+
+        Rng rng(22999ull + (is_fp8 ? 500 : 0) + num_splits * 17);
+        id<MTLBuffer> bufQ = ctx.alloc_buffer(static_cast<size_t>(B) * Hq * D * sizeof(uint16_t));
+        id<MTLBuffer> bufK = ctx.alloc_buffer(plane_elems * elem_bytes);
+        id<MTLBuffer> bufV = ctx.alloc_buffer(plane_elems * elem_bytes);
+        id<MTLBuffer> bufBT = ctx.alloc_buffer(static_cast<size_t>(B) * max_pages_per_seq * sizeof(int32_t));
+        id<MTLBuffer> bufSL = ctx.alloc_buffer(static_cast<size_t>(B) * sizeof(int32_t));
+        id<MTLBuffer> bufPO = ctx.alloc_buffer(static_cast<size_t>(B) * num_splits * Hq * D * sizeof(float));
+        id<MTLBuffer> bufPLSE = ctx.alloc_buffer(static_cast<size_t>(B) * num_splits * Hq * sizeof(float));
+        id<MTLBuffer> bufO = ctx.alloc_buffer(static_cast<size_t>(B) * Hq * D * sizeof(uint16_t) + kGuardBytes);
+        id<MTLBuffer> bufP = ctx.alloc_buffer(sizeof(GrainPagedDecodeParams));
+        ctx.commit_residency();
+
+        auto* pQ = static_cast<uint16_t*>(bufQ.contents);
+        auto* pBT = static_cast<int32_t*>(bufBT.contents);
+        std::memcpy(bufSL.contents, seq_lens.data(), B * sizeof(int32_t));
+        std::vector<double> Q_ref(static_cast<size_t>(B) * Hq * D);
+        for (size_t i = 0; i < Q_ref.size(); ++i) {
+            pQ[i] = float_to_bf16(rng.uniform_pm1());
+            Q_ref[i] = static_cast<double>(bf16_to_float(pQ[i]));
+        }
+        for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t p = 0; p < max_pages_per_seq; ++p) {
+                pBT[b * max_pages_per_seq + p] = static_cast<int32_t>((b * max_pages_per_seq + p) % num_pages);
+            }
+        }
+        std::vector<double> K_ref(plane_elems, 0.0), V_ref(plane_elems, 0.0);
+        for (uint32_t b = 0; b < B; ++b) {
+            if (seq_lens[b] <= 0) continue;
+            for (uint32_t t = 0; t < static_cast<uint32_t>(seq_lens[b]); ++t) {
+                int32_t phys = pBT[b * max_pages_per_seq + (t / page_tokens)];
+                size_t base = (static_cast<size_t>(phys) * page_tokens + (t % page_tokens)) * Hkv * D;
+                for (uint32_t i = 0; i < Hkv * D; ++i) {
+                    float kf = rng.uniform_pm1(), vf = rng.uniform_pm1();
+                    if (!is_fp8) {
+                        uint16_t kb = float_to_bf16(kf), vb = float_to_bf16(vf);
+                        static_cast<uint16_t*>(bufK.contents)[base + i] = kb;
+                        static_cast<uint16_t*>(bufV.contents)[base + i] = vb;
+                        K_ref[base + i] = static_cast<double>(bf16_to_float(kb));
+                        V_ref[base + i] = static_cast<double>(bf16_to_float(vb));
+                    } else {
+                        uint8_t ke = fp8_e4m3_encode(kf / k_scale), ve = fp8_e4m3_encode(vf / v_scale);
+                        static_cast<uint8_t*>(bufK.contents)[base + i] = ke;
+                        static_cast<uint8_t*>(bufV.contents)[base + i] = ve;
+                        K_ref[base + i] = static_cast<double>(fp8_e4m3_decode(ke) * k_scale);
+                        V_ref[base + i] = static_cast<double>(fp8_e4m3_decode(ve) * v_scale);
+                    }
+                }
+            }
+        }
+        poison_f32(bufPO.contents, static_cast<size_t>(B) * num_splits * Hq * D);
+        poison_f32(bufPLSE.contents, static_cast<size_t>(B) * num_splits * Hq);
+        poison_bf16_with_guard(bufO.contents, static_cast<size_t>(B) * Hq * D);
+
+        GrainPagedDecodeParams params{
+            B, Hq, Hkv, D, Hq * D, Hq * D, page_tokens, max_pages_per_seq,
+            num_splits, num_pages, sm_scale, k_scale, v_scale, 0u, 0u, 0u
+        };
+        std::memcpy(bufP.contents, &params, sizeof(params));
+        const std::string kdec = is_fp8 ? "paged_decode_fp8" : "paged_decode_bf16";
+
+        [ctx.cmd_buf beginCommandBufferWithAllocator:ctx.allocator];
+        id<MTL4ComputeCommandEncoder> enc = [ctx.cmd_buf computeCommandEncoder];
+        [enc setComputePipelineState:psos.at(kdec)];
+        [ctx.arg_table setAddress:bufQ.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufK.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufV.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufBT.gpuAddress atIndex:3];
+        [ctx.arg_table setAddress:bufSL.gpuAddress atIndex:4];
+        [ctx.arg_table setAddress:bufPO.gpuAddress atIndex:5];
+        [ctx.arg_table setAddress:bufPLSE.gpuAddress atIndex:6];
+        [ctx.arg_table setAddress:bufP.gpuAddress atIndex:7];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(grain_div_ceil_u32(Hq, 4u), num_splits, B)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                     visibilityOptions:MTL4VisibilityOptionDevice];
+        [enc setComputePipelineState:psos.at("paged_decode_combine")];
+        [ctx.arg_table setAddress:bufPO.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufPLSE.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufO.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufP.gpuAddress atIndex:3];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [ctx.cmd_buf endCommandBuffer];
+
+        std::string err;
+        if (!ctx.submit_and_wait(err)) {
+            std::printf("[FAIL] %s (D=256): %s\n", kdec.c_str(), err.c_str());
+            ++stats.failed;
+            return false;
+        }
+        std::vector<double> O_ref(static_cast<size_t>(B) * Hq * D, 0.0);
+        for (uint32_t b = 0; b < B; ++b) {
+            std::vector<double> q_row(Q_ref.begin() + static_cast<size_t>(b) * Hq * D,
+                                      Q_ref.begin() + static_cast<size_t>(b + 1u) * Hq * D);
+            uint32_t sl = (seq_lens[b] > 0) ? static_cast<uint32_t>(seq_lens[b]) : 0u;
+            ref_causal_gqa_row(q_row, K_ref, V_ref, pBT + b * max_pages_per_seq,
+                               sl, Hq, Hkv, D, page_tokens, static_cast<double>(sm_scale),
+                               O_ref.data() + static_cast<size_t>(b) * Hq * D);
+        }
+        return check_bf16_vs_f64(kdec + "_D256", static_cast<const uint16_t*>(bufO.contents),
+                                 O_ref.data(), B, Hq * D, Hq * D, 2e-2, 5e-3, stats);
+    }
+}
+
+inline bool test_paged_extend_4o6(Metal4Context& ctx,
+                                  const std::map<std::string, id<MTLComputePipelineState>>& psos,
+                                  uint32_t Hq,
+                                  uint32_t Hkv,
+                                  uint32_t D,
+                                  const std::vector<int32_t>& seq_lens,
+                                  const std::vector<int32_t>& req_idx,
+                                  const std::vector<int32_t>& q_pos,
+                                  float k_scale,
+                                  float v_scale,
+                                  const std::string& tag,
+                                  GateStatsView stats) {
+    @autoreleasepool {
+        const uint32_t B = static_cast<uint32_t>(seq_lens.size());
+        const uint32_t M = static_cast<uint32_t>(req_idx.size());
+        const uint32_t page_tokens = 64u;
+        uint32_t max_sl = 1u;
+        for (int32_t sl : seq_lens) {
+            if (sl > 0) max_sl = std::max(max_sl, static_cast<uint32_t>(sl));
+        }
+        const uint32_t max_pages_per_seq = grain_div_ceil_u32(max_sl, page_tokens) + 1u;
+        const uint32_t num_pages = B * max_pages_per_seq + 2u;
+        const uint32_t head_bytes = grain_4o6kv_head_bytes(D);
+        const float sm_scale = 1.0f / std::sqrt(static_cast<float>(D));
+        const size_t total_slots = static_cast<size_t>(num_pages) * page_tokens;
+        const size_t cache_bytes = total_slots * Hkv * head_bytes;
+
+        Rng rng(406300ull + Hq * 11u + Hkv * 5u + D * 19u + max_sl * 7u + M * 3u);
+
+        id<MTLBuffer> bufQ = ctx.alloc_buffer(static_cast<size_t>(M) * Hq * D * sizeof(uint16_t));
+        id<MTLBuffer> bufK = ctx.alloc_buffer(cache_bytes);
+        id<MTLBuffer> bufV = ctx.alloc_buffer(cache_bytes);
+        id<MTLBuffer> bufBT = ctx.alloc_buffer(static_cast<size_t>(B) * max_pages_per_seq * sizeof(int32_t));
+        id<MTLBuffer> bufSL = ctx.alloc_buffer(static_cast<size_t>(B) * sizeof(int32_t));
+        id<MTLBuffer> bufReq = ctx.alloc_buffer(static_cast<size_t>(M) * sizeof(int32_t));
+        id<MTLBuffer> bufQPos = ctx.alloc_buffer(static_cast<size_t>(M) * sizeof(int32_t));
+        id<MTLBuffer> bufO = ctx.alloc_buffer(static_cast<size_t>(M) * Hq * D * sizeof(uint16_t) + kGuardBytes);
+        id<MTLBuffer> bufP = ctx.alloc_buffer(sizeof(GrainPagedExtendParams));
+        ctx.commit_residency();
+
+        std::memcpy(bufSL.contents, seq_lens.data(), B * sizeof(int32_t));
+        std::memcpy(bufReq.contents, req_idx.data(), M * sizeof(int32_t));
+        std::memcpy(bufQPos.contents, q_pos.data(), M * sizeof(int32_t));
+
+        auto* pQ = static_cast<uint16_t*>(bufQ.contents);
+        std::vector<double> Q_ref(static_cast<size_t>(M) * Hq * D);
+        for (size_t i = 0; i < Q_ref.size(); ++i) {
+            pQ[i] = float_to_bf16(rng.uniform_pm1());
+            Q_ref[i] = static_cast<double>(bf16_to_float(pQ[i]));
+        }
+
+        auto* pBT = static_cast<int32_t*>(bufBT.contents);
+        std::vector<int32_t> perm(num_pages);
+        std::iota(perm.begin(), perm.end(), 0);
+        for (uint32_t i = num_pages - 1u; i > 0u; --i) {
+            uint32_t j = static_cast<uint32_t>(rng.next_u64() % (i + 1u));
+            std::swap(perm[i], perm[j]);
+        }
+        for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t p = 0; p < max_pages_per_seq; ++p) {
+                pBT[b * max_pages_per_seq + p] = perm[b * max_pages_per_seq + p];
+            }
+        }
+
+        std::vector<double> K_ref(total_slots * Hkv * D, 0.0);
+        std::vector<double> V_ref(total_slots * Hkv * D, 0.0);
+        poison_bytes(bufK.contents, cache_bytes);
+        poison_bytes(bufV.contents, cache_bytes);
+        auto* pK = static_cast<uint8_t*>(bufK.contents);
+        auto* pV = static_cast<uint8_t*>(bufV.contents);
+        std::vector<uint16_t> k_tmp(D), v_tmp(D);
+
+        for (uint32_t b = 0; b < B; ++b) {
+            if (seq_lens[b] <= 0) continue;
+            for (uint32_t t = 0; t < static_cast<uint32_t>(seq_lens[b]); ++t) {
+                const int32_t phys = pBT[b * max_pages_per_seq + (t / page_tokens)];
+                const size_t slot = static_cast<size_t>(phys) * page_tokens + (t % page_tokens);
+                for (uint32_t h = 0; h < Hkv; ++h) {
+                    for (uint32_t d = 0; d < D; ++d) {
+                        k_tmp[d] = float_to_bf16(rng.uniform_pm1() * 1.5f);
+                        v_tmp[d] = float_to_bf16(rng.uniform_pm1() * 1.5f);
+                    }
+                    const size_t rec_off = (slot * Hkv + h) * head_bytes;
+                    const size_t ref_off = (slot * Hkv + h) * D;
+                    pack_4o6kv_head(k_tmp.data(), D, k_scale, pK + rec_off, K_ref.data() + ref_off);
+                    pack_4o6kv_head(v_tmp.data(), D, v_scale, pV + rec_off, V_ref.data() + ref_off);
+                }
+            }
+        }
+        poison_bf16_with_guard(bufO.contents, static_cast<size_t>(M) * Hq * D);
+
+        GrainPagedExtendParams params{
+            M, B, Hq, Hkv, D, Hq * D, Hq * D, page_tokens, max_pages_per_seq,
+            num_pages, sm_scale, k_scale, v_scale, 0u, 0u, 0u
+        };
+        std::memcpy(bufP.contents, &params, sizeof(params));
+
+        [ctx.cmd_buf beginCommandBufferWithAllocator:ctx.allocator];
+        id<MTL4ComputeCommandEncoder> enc = [ctx.cmd_buf computeCommandEncoder];
+        [enc setComputePipelineState:psos.at("paged_extend_4o6")];
+        [ctx.arg_table setAddress:bufQ.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufK.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufV.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufBT.gpuAddress atIndex:3];
+        [ctx.arg_table setAddress:bufSL.gpuAddress atIndex:4];
+        [ctx.arg_table setAddress:bufReq.gpuAddress atIndex:5];
+        [ctx.arg_table setAddress:bufQPos.gpuAddress atIndex:6];
+        [ctx.arg_table setAddress:bufO.gpuAddress atIndex:7];
+        [ctx.arg_table setAddress:bufP.gpuAddress atIndex:8];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(grain_div_ceil_u32(Hq, 4u), M, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [ctx.cmd_buf endCommandBuffer];
+
+        std::string err;
+        if (!ctx.submit_and_wait(err)) {
+            std::printf("[FAIL] paged_extend_4o6 (%s): %s\n", tag.c_str(), err.c_str());
+            ++stats.failed;
+            return false;
+        }
+
+        std::vector<double> O_ref(static_cast<size_t>(M) * Hq * D, 0.0);
+        for (uint32_t r = 0; r < M; ++r) {
+            if (req_idx[r] < 0 || q_pos[r] < 0) continue;
+            const uint32_t b = static_cast<uint32_t>(req_idx[r]);
+            const uint32_t kvl = (seq_lens[b] > 0)
+                                     ? std::min(static_cast<uint32_t>(q_pos[r] + 1), static_cast<uint32_t>(seq_lens[b]))
+                                     : 0u;
+            std::vector<double> q_row(Q_ref.begin() + static_cast<size_t>(r) * Hq * D,
+                                      Q_ref.begin() + static_cast<size_t>(r + 1u) * Hq * D);
+            ref_causal_gqa_row(q_row, K_ref, V_ref, pBT + b * max_pages_per_seq,
+                               kvl, Hq, Hkv, D, page_tokens, static_cast<double>(sm_scale),
+                               O_ref.data() + static_cast<size_t>(r) * Hq * D);
+        }
+        return check_bf16_vs_f64("paged_extend_4o6_" + tag,
+                                 static_cast<const uint16_t*>(bufO.contents),
+                                 O_ref.data(), M, Hq * D, Hq * D, 2e-2, 5e-3, stats);
+    }
+}
+
+inline bool test_flash_prefill_nax_4o6(Metal4Context& ctx,
+                                       const std::map<std::string, id<MTLComputePipelineState>>& psos,
+                                       uint32_t M,
+                                       uint32_t q_offset,
+                                       bool is_paged,
+                                       uint32_t Hq,
+                                       uint32_t Hkv,
+                                       uint32_t D,
+                                       float k_scale,
+                                       float v_scale,
+                                       GateStatsView stats) {
+    @autoreleasepool {
+        const uint32_t kv_len = q_offset + M;
+        const uint32_t page_tokens = 64u;
+        const uint32_t num_pages = grain_div_ceil_u32(kv_len, page_tokens) + 2u;
+        const uint32_t head_bytes = grain_4o6kv_head_bytes(D);
+        const float sm_scale = 1.0f / std::sqrt(static_cast<float>(D));
+        const size_t kv_slots = is_paged ? (static_cast<size_t>(num_pages) * page_tokens) : kv_len;
+        const size_t cache_bytes = kv_slots * Hkv * head_bytes;
+
+        Rng rng(406400ull + M * 43u + q_offset * 11u + (is_paged ? 500u : 0u) + D * 3u);
+
+        id<MTLBuffer> bufQ = ctx.alloc_buffer(static_cast<size_t>(M) * Hq * D * sizeof(uint16_t));
+        id<MTLBuffer> bufK = ctx.alloc_buffer(cache_bytes);
+        id<MTLBuffer> bufV = ctx.alloc_buffer(cache_bytes);
+        id<MTLBuffer> bufBT = ctx.alloc_buffer(static_cast<size_t>(num_pages) * sizeof(int32_t));
+        id<MTLBuffer> bufO = ctx.alloc_buffer(static_cast<size_t>(M) * Hq * D * sizeof(uint16_t) + kGuardBytes);
+        id<MTLBuffer> bufP = ctx.alloc_buffer(sizeof(GrainFlashPrefillParams));
+        ctx.commit_residency();
+
+        auto* pQ = static_cast<uint16_t*>(bufQ.contents);
+        std::vector<double> Q_ref(static_cast<size_t>(M) * Hq * D);
+        for (size_t i = 0; i < Q_ref.size(); ++i) {
+            pQ[i] = float_to_bf16(rng.uniform_pm1());
+            Q_ref[i] = static_cast<double>(bf16_to_float(pQ[i]));
+        }
+
+        auto* pBT = static_cast<int32_t*>(bufBT.contents);
+        std::vector<int32_t> perm(num_pages);
+        std::iota(perm.begin(), perm.end(), 0);
+        if (is_paged) {
+            for (uint32_t i = num_pages - 1u; i > 0u; --i) {
+                uint32_t j = static_cast<uint32_t>(rng.next_u64() % (i + 1u));
+                std::swap(perm[i], perm[j]);
+            }
+        }
+        std::memcpy(pBT, perm.data(), num_pages * sizeof(int32_t));
+
+        std::vector<double> K_ref(kv_slots * Hkv * D, 0.0);
+        std::vector<double> V_ref(kv_slots * Hkv * D, 0.0);
+        poison_bytes(bufK.contents, cache_bytes);
+        poison_bytes(bufV.contents, cache_bytes);
+        auto* pK = static_cast<uint8_t*>(bufK.contents);
+        auto* pV = static_cast<uint8_t*>(bufV.contents);
+        std::vector<uint16_t> k_tmp(D), v_tmp(D);
+
+        for (uint32_t t = 0; t < kv_len; ++t) {
+            const size_t slot = is_paged
+                                    ? (static_cast<size_t>(pBT[t / page_tokens]) * page_tokens + (t % page_tokens))
+                                    : t;
+            for (uint32_t h = 0; h < Hkv; ++h) {
+                for (uint32_t d = 0; d < D; ++d) {
+                    k_tmp[d] = float_to_bf16(rng.uniform_pm1() * 1.5f);
+                    v_tmp[d] = float_to_bf16(rng.uniform_pm1() * 1.5f);
+                }
+                const size_t rec_off = (slot * Hkv + h) * head_bytes;
+                const size_t ref_off = (slot * Hkv + h) * D;
+                pack_4o6kv_head(k_tmp.data(), D, k_scale, pK + rec_off, K_ref.data() + ref_off);
+                pack_4o6kv_head(v_tmp.data(), D, v_scale, pV + rec_off, V_ref.data() + ref_off);
+            }
+        }
+        poison_bf16_with_guard(bufO.contents, static_cast<size_t>(M) * Hq * D);
+
+        GrainFlashPrefillParams params{
+            M, kv_len, q_offset, Hq, Hkv, D,
+            Hq * D, Hkv * D, Hkv * D, Hq * D,
+            page_tokens, is_paged ? 1u : 0u, sm_scale, k_scale, v_scale, num_pages
+        };
+        std::memcpy(bufP.contents, &params, sizeof(params));
+
+        [ctx.cmd_buf beginCommandBufferWithAllocator:ctx.allocator];
+        id<MTL4ComputeCommandEncoder> enc = [ctx.cmd_buf computeCommandEncoder];
+        [enc setComputePipelineState:psos.at("flash_prefill_nax_4o6")];
+        [ctx.arg_table setAddress:bufQ.gpuAddress atIndex:0];
+        [ctx.arg_table setAddress:bufK.gpuAddress atIndex:1];
+        [ctx.arg_table setAddress:bufV.gpuAddress atIndex:2];
+        [ctx.arg_table setAddress:bufBT.gpuAddress atIndex:3];
+        [ctx.arg_table setAddress:bufO.gpuAddress atIndex:4];
+        [ctx.arg_table setAddress:bufP.gpuAddress atIndex:5];
+        [enc setArgumentTable:ctx.arg_table];
+        [enc dispatchThreadgroups:MTLSizeMake(grain_div_ceil_u32(M, 32u), Hq, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [ctx.cmd_buf endCommandBuffer];
+
+        std::string err;
+        if (!ctx.submit_and_wait(err)) {
+            std::printf("[FAIL] flash_prefill_nax_4o6 (M=%u,off=%u,D=%u,paged=%d): %s\n",
+                        M, q_offset, D, is_paged ? 1 : 0, err.c_str());
+            ++stats.failed;
+            return false;
+        }
+
+        std::vector<int32_t> ident_bt(num_pages);
+        std::iota(ident_bt.begin(), ident_bt.end(), 0);
+        const int32_t* ref_bt = is_paged ? pBT : ident_bt.data();
+        const uint32_t ref_pt = is_paged ? page_tokens : kv_len;
+
+        std::vector<double> O_ref(static_cast<size_t>(M) * Hq * D, 0.0);
+        for (uint32_t r = 0; r < M; ++r) {
+            std::vector<double> q_row(Q_ref.begin() + static_cast<size_t>(r) * Hq * D,
+                                      Q_ref.begin() + static_cast<size_t>(r + 1u) * Hq * D);
+            ref_causal_gqa_row(q_row, K_ref, V_ref, ref_bt,
+                               q_offset + r + 1u, Hq, Hkv, D, ref_pt, static_cast<double>(sm_scale),
+                               O_ref.data() + static_cast<size_t>(r) * Hq * D);
+        }
+        std::string lbl = std::string("flash_prefill_nax_4o6") + (is_paged ? "_paged" : "_contig") +
+                          "(M=" + std::to_string(M) + ",off=" + std::to_string(q_offset) + ",D=" + std::to_string(D) + ")";
+        return check_bf16_vs_f64(lbl, static_cast<const uint16_t*>(bufO.contents),
+                                 O_ref.data(), M, Hq * D, Hq * D, 3.5e-2, 1e-2, stats);
+    }
+}
+
+// ===========================================================================
 // 3. State Copy (Null Row 0 Immutability!), Save Hidden, Gather/Scatter Rows
 // ===========================================================================
 
@@ -2164,6 +2940,64 @@ inline void run_all_m1_gates(Metal4Context& ctx,
     }
     test_flash_prefill_nax(ctx, psos, 65u, 0u, false, true, 16u, 4u, 64u, stats);
     test_flash_prefill_nax(ctx, psos, 65u, 0u, true,  true, 16u, 4u, 96u, stats);
+
+    std::printf("\n=== M2 Gate 2B: Native Block-16 4o6kv (L1-MAE, Write, Decode, Extend, Flash Prefill, D=128 & D=256) ===\n");
+    // 1) L1-MAE strictly lower than plain block-16 FP4 (divisor=6.0) on Gaussian & Laplacian KV tensors
+    test_4o6kv_l1_mae_superiority(stats);
+
+    // 2) Bit-exact paged_kv_write_4o6 at D=128, D=256, and boundary D=96 (with |x|=1e5 outliers & neg slots)
+    test_paged_kv_write_4o6(ctx, psos, 8u, 128u, 1.0f,  1.0f,  stats);
+    test_paged_kv_write_4o6(ctx, psos, 8u, 128u, 0.05f, 0.08f, stats);
+    test_paged_kv_write_4o6(ctx, psos, 2u, 256u, 1.0f,  1.0f,  stats);
+    test_paged_kv_write_4o6(ctx, psos, 2u, 256u, 0.05f, 0.08f, stats);
+    test_paged_kv_write_4o6(ctx, psos, 4u, 96u,  1.0f,  1.0f,  stats);
+
+    // 3) paged_decode_4o6 across seq_len in {1, 17, 63, 64, 65, 257, 1025}, D=128 & D=256, splits {1, 4, 8}
+    for (uint32_t splits : {1u, 4u, 8u}) {
+        test_paged_decode_4o6(ctx, psos, 32u, 8u, 128u, splits, {1, 17, 63, 64},      1.0f,  1.0f,  stats);
+        test_paged_decode_4o6(ctx, psos, 32u, 8u, 128u, splits, {0, 65, 257, 1025},   1.0f,  1.0f,  stats);
+        test_paged_decode_4o6(ctx, psos, 16u, 2u, 256u, splits, {1, 17, 63, 64},      1.0f,  1.0f,  stats);
+        test_paged_decode_4o6(ctx, psos, 16u, 2u, 256u, splits, {0, 65, 257, 1025},   0.05f, 0.08f, stats);
+    }
+    test_paged_decode_4o6(ctx, psos, 16u, 4u, 96u,  4u, {17, 65}, 1.0f, 1.0f, stats);
+    test_paged_decode_4o6(ctx, psos, 16u, 4u, 192u, 4u, {17, 65}, 1.0f, 1.0f, stats);
+    // Also verify D=256 upgrade on BF16/FP8 decode baselines
+    test_paged_decode_d256_baseline(ctx, psos, false, 4u, {1, 63, 65, 257}, stats);
+    test_paged_decode_d256_baseline(ctx, psos, true,  4u, {0, 17, 64, 257}, stats);
+
+    // 4) paged_extend_4o6: GQA=4 (D=128), GQA=2 (GQA<4!, D=128 & D=256), GQA=8 (D=256 Qwen4 QSA),
+    //    spanning seq_len in {1, 17, 63, 64, 65, 257, 1025} + inactive padded rows
+    {
+        // Mixed ragged batch covering {1, 17, 63, 64, 65, 257, 1025} + inactive (-1)
+        const std::vector<int32_t> sl_all = {1, 17, 63, 64, 65, 257, 1025, 0};
+        std::vector<int32_t> req_mix = {0, 1, 2, 3, -1, 4, 5, 6, 7};
+        std::vector<int32_t> pos_mix = {0, 16, 62, 63, -1, 64, 256, 1024, 0};
+        for (int i = 0; i < 16; ++i) {
+            req_mix.push_back(6);
+            pos_mix.push_back(1008 + i);
+        }
+        test_paged_extend_4o6(ctx, psos, 32u, 8u, 128u, sl_all, req_mix, pos_mix, 1.0f,  1.0f,  "gqa4_D128_mixed", stats);
+        test_paged_extend_4o6(ctx, psos, 8u,  4u, 128u, sl_all, req_mix, pos_mix, 0.05f, 0.08f, "gqa2_D128_mixed", stats);
+        test_paged_extend_4o6(ctx, psos, 16u, 2u, 256u, sl_all, req_mix, pos_mix, 1.0f,  1.0f,  "gqa8_D256_mixed", stats);
+        test_paged_extend_4o6(ctx, psos, 8u,  4u, 256u, sl_all, req_mix, pos_mix, 0.05f, 0.08f, "gqa2_D256_mixed", stats);
+        test_paged_extend_4o6(ctx, psos, 16u, 4u, 96u,  sl_all, req_mix, pos_mix, 1.0f,  1.0f,  "gqa4_D96_mixed",  stats);
+        test_paged_extend_4o6(ctx, psos, 16u, 4u, 192u, sl_all, req_mix, pos_mix, 1.0f,  1.0f,  "gqa4_D192_mixed", stats);
+    }
+
+    // 5) flash_prefill_nax_4o6: paged & contiguous, D=128 & D=256, seq_len in {1, 17, 63, 64, 65, 257, 1025}
+    for (bool is_paged : {false, true}) {
+        for (uint32_t M : {1u, 17u, 63u, 64u, 65u, 257u}) {
+            test_flash_prefill_nax_4o6(ctx, psos, M, 0u, is_paged, 32u, 8u, 128u, 1.0f, 1.0f, stats);
+            test_flash_prefill_nax_4o6(ctx, psos, M, 0u, is_paged, 16u, 2u, 256u, 1.0f, 1.0f, stats);
+        }
+        // seq_len = 1025 full causal prefill (q_offset=0) AND chunked (q_offset=896, M=129)
+        test_flash_prefill_nax_4o6(ctx, psos, 1025u, 0u,   is_paged, 8u,  2u, 128u, 1.0f,  1.0f,  stats);
+        test_flash_prefill_nax_4o6(ctx, psos, 1025u, 0u,   is_paged, 4u,  2u, 256u, 0.05f, 0.08f, stats);
+        test_flash_prefill_nax_4o6(ctx, psos, 129u,  896u, is_paged, 32u, 8u, 128u, 0.05f, 0.08f, stats);
+        test_flash_prefill_nax_4o6(ctx, psos, 129u,  896u, is_paged, 16u, 2u, 256u, 1.0f,  1.0f,  stats);
+    }
+    test_flash_prefill_nax_4o6(ctx, psos, 65u, 31u, true, 16u, 4u, 96u,  1.0f, 1.0f, stats);
+    test_flash_prefill_nax_4o6(ctx, psos, 65u, 31u, true, 16u, 4u, 192u, 1.0f, 1.0f, stats);
 
     std::printf("\n=== M1 Gate 3: ContinuationPool State Copy (Null Row 0 Immutability!), Save Hidden, Gather/Scatter ===\n");
     test_state_copy_and_null_row0(ctx, psos, 4096u, 4096u, stats);

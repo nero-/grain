@@ -104,19 +104,22 @@ struct KernelSuite {
             {"kernels/norm_rope/residual_rmsnorm.metal", {{"residual_rmsnorm_bf16", 256u}}},
             {"kernels/norm_rope/qk_rmsnorm_rope.metal", {{"qk_rmsnorm_rope_bf16", 128u}}},
             {"kernels/norm_rope/swiglu.metal", {{"swiglu_bf16", 256u}}},
-            // M1 Paged GQA Attention & KV-Write kernels
+            // M1/M2 Paged GQA Attention & KV-Write kernels (BF16, FP8, 4o6kv)
             {"kernels/attention/paged_kv_write.metal", {
                 {"paged_kv_write_bf16", 128u}, {"paged_kv_write_fp8", 128u},
+                {"paged_kv_write_4o6", 128u},
             }},
             {"kernels/attention/paged_decode.metal", {
                 {"paged_decode_bf16", 128u}, {"paged_decode_fp8", 128u},
-                {"paged_decode_combine", 128u},
+                {"paged_decode_4o6", 128u}, {"paged_decode_combine", 128u},
             }},
             {"kernels/attention/paged_extend.metal", {
                 {"paged_extend_bf16", 128u}, {"paged_extend_fp8", 128u},
+                {"paged_extend_4o6", 128u},
             }},
             {"kernels/attention/flash_prefill_nax.metal", {
                 {"flash_prefill_nax_bf16", 128u}, {"flash_prefill_nax_fp8", 128u},
+                {"flash_prefill_nax_4o6", 128u},
             }},
             // M1 Continuation State & Row kernels
             {"kernels/state/state_copy.metal", {{"state_copy_bytes", 256u}}},

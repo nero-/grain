@@ -473,6 +473,169 @@ inline void decode_mxfp8_buffer(const uint8_t* data,
     }
 }
 
+// ---------------------------------------------------------------------------
+// Block-16 4o6kv KV-cache exact FP64 reference pack / unpack
+// ---------------------------------------------------------------------------
+
+// Quantizes 16 float elements with plain block-16 FP4 (divisor = 6.0 only) for MAE baseline comparison.
+inline double pack_fp4_div6_block16(const float* x16,
+                                    uint8_t* dst_data8,
+                                    uint8_t& dst_scale,
+                                    double* decoded16_out = nullptr) {
+    float amax = 0.0f;
+    for (uint32_t j = 0; j < 16u; ++j) {
+        amax = std::max(amax, std::fabs(x16[j]));
+    }
+    if (!(amax > 0.0f)) {
+        std::memset(dst_data8, 0, 8);
+        dst_scale = 0u;
+        if (decoded16_out) std::fill(decoded16_out, decoded16_out + 16, 0.0);
+        return 0.0;
+    }
+    const float sc_raw = std::clamp(amax / 6.0f, 0.0f, GRAIN_FP8_E4M3_MAX);
+    const uint8_t s_byte = fp8_e4m3_encode(sc_raw);
+    const float s = fp8_e4m3_decode(s_byte);
+    dst_scale = s_byte;
+    if (!(s > 0.0f)) {
+        std::memset(dst_data8, 0, 8);
+        double err = 0.0;
+        for (uint32_t j = 0; j < 16u; ++j) {
+            err += std::fabs(static_cast<double>(x16[j]));
+            if (decoded16_out) decoded16_out[j] = 0.0;
+        }
+        return err;
+    }
+    uint8_t q[16];
+    double err = 0.0;
+    for (uint32_t j = 0; j < 16u; ++j) {
+        q[j] = fp4_e2m1_encode(std::clamp(x16[j] / s, -GRAIN_FP4_E2M1_MAX, GRAIN_FP4_E2M1_MAX));
+        const double dq = static_cast<double>(fp4_e2m1_decode(q[j])) * static_cast<double>(s);
+        err += std::fabs(static_cast<double>(x16[j]) - dq);
+        if (decoded16_out) decoded16_out[j] = dq;
+    }
+    for (uint32_t i = 0; i < 8u; ++i) {
+        dst_data8[i] = static_cast<uint8_t>((q[2u * i] & 0x0Fu) | ((q[2u * i + 1u] & 0x0Fu) << 4u));
+    }
+    return err;
+}
+
+// Quantizes 16 float elements via block-16 4o6kv (E2M1 + E4M3 4-or-6 L1-MAE selector).
+// Returns L1 error (FP64) and optionally sets picked_four = true when Candidate 4 won.
+inline double pack_4o6kv_block16(const float* x16,
+                                 uint8_t* dst_data8,
+                                 uint8_t& dst_scale,
+                                 double* decoded16_out = nullptr,
+                                 bool* picked_four = nullptr) {
+    if (picked_four) *picked_four = false;
+    float amax = 0.0f;
+    for (uint32_t j = 0; j < 16u; ++j) {
+        amax = std::max(amax, std::fabs(x16[j]));
+    }
+    if (!(amax > 0.0f)) {
+        std::memset(dst_data8, 0, 8);
+        dst_scale = 0u;
+        if (decoded16_out) std::fill(decoded16_out, decoded16_out + 16, 0.0);
+        return 0.0;
+    }
+
+    const uint8_t s6_byte = fp8_e4m3_encode(std::clamp(amax / 6.0f, 0.0f, GRAIN_FP8_E4M3_MAX));
+    const uint8_t s4_byte = fp8_e4m3_encode(std::clamp(amax / 4.0f, 0.0f, GRAIN_FP8_E4M3_MAX));
+    const float s6 = fp8_e4m3_decode(s6_byte);
+    const float s4 = fp8_e4m3_decode(s4_byte);
+
+    uint8_t q6[16] = {};
+    double dq6[16] = {};
+    double err6 = INFINITY;
+    if (s6 > 0.0f) {
+        err6 = 0.0;
+        for (uint32_t j = 0; j < 16u; ++j) {
+            q6[j] = fp4_e2m1_encode(std::clamp(x16[j] / s6, -GRAIN_FP4_E2M1_MAX, GRAIN_FP4_E2M1_MAX));
+            dq6[j] = static_cast<double>(fp4_e2m1_decode(q6[j])) * static_cast<double>(s6);
+            err6 += std::fabs(static_cast<double>(x16[j]) - dq6[j]);
+        }
+    }
+
+    uint8_t q4[16] = {};
+    double dq4[16] = {};
+    double err4 = INFINITY;
+    if (s4 > 0.0f) {
+        err4 = 0.0;
+        for (uint32_t j = 0; j < 16u; ++j) {
+            q4[j] = fp4_e2m1_encode(std::clamp(x16[j] / s4, -GRAIN_FP4_E2M1_MAX, GRAIN_FP4_E2M1_MAX));
+            dq4[j] = static_cast<double>(fp4_e2m1_decode(q4[j])) * static_cast<double>(s4);
+            err4 += std::fabs(static_cast<double>(x16[j]) - dq4[j]);
+        }
+    }
+
+    const bool use4 = (err4 < err6);
+    if (picked_four) *picked_four = use4;
+    const uint8_t* q_win = use4 ? q4 : q6;
+    const double* dq_win = use4 ? dq4 : dq6;
+    dst_scale = use4 ? s4_byte : s6_byte;
+    for (uint32_t i = 0; i < 8u; ++i) {
+        dst_data8[i] = static_cast<uint8_t>((q_win[2u * i] & 0x0Fu) | ((q_win[2u * i + 1u] & 0x0Fu) << 4u));
+    }
+    if (decoded16_out) {
+        for (uint32_t j = 0; j < 16u; ++j) {
+            decoded16_out[j] = dq_win[j];
+        }
+    }
+    if (use4) return err4;
+    if (std::isfinite(err6)) return err6;
+    // Both s4 and s6 underflowed E4M3 -> emitted zeros; return exact L1 error vs 0
+    double zero_err = 0.0;
+    for (uint32_t j = 0; j < 16u; ++j) zero_err += std::fabs(static_cast<double>(x16[j]));
+    return zero_err;
+}
+
+// Packs one BF16 head vector [D] (D % 16 == 0) into contiguous 4o6kv record of size
+// head_bytes = (D/2) + (D/16) = 9*(D/16). Optional `decoded_out` receives dequantized FP64
+// values already multiplied back by global `plane_scale`.
+inline void pack_4o6kv_head(const uint16_t* in_bf16,
+                            uint32_t D,
+                            float plane_scale,
+                            uint8_t* dst_rec,
+                            double* decoded_out = nullptr) {
+    const uint32_t num_blocks = D >> 4u;
+    const uint32_t data_bytes = D >> 1u;
+    const float sc_eff = (plane_scale > 0.0f) ? plane_scale : 1.0f;
+    const float inv_s = (plane_scale > 0.0f) ? (1.0f / plane_scale) : 1.0f;
+    float x16[16];
+    double dq16[16];
+    for (uint32_t b = 0; b < num_blocks; ++b) {
+        for (uint32_t j = 0; j < 16u; ++j) {
+            x16[j] = bf16_to_float(in_bf16[b * 16u + j]) * inv_s;
+        }
+        uint8_t sc_byte = 0u;
+        pack_4o6kv_block16(x16, dst_rec + b * 8u, sc_byte, decoded_out ? dq16 : nullptr);
+        dst_rec[data_bytes + b] = sc_byte;
+        if (decoded_out) {
+            for (uint32_t j = 0; j < 16u; ++j) {
+                decoded_out[b * 16u + j] = dq16[j] * static_cast<double>(sc_eff);
+            }
+        }
+    }
+}
+
+// Decodes one 4o6kv head record [head_bytes] into FP64 [D] multiplied by global `plane_scale`.
+inline void decode_4o6kv_head(const uint8_t* rec,
+                              uint32_t D,
+                              float plane_scale,
+                              double* out) {
+    const uint32_t num_blocks = D >> 4u;
+    const uint32_t data_bytes = D >> 1u;
+    const double sc_eff = static_cast<double>((plane_scale > 0.0f) ? plane_scale : 1.0f);
+    for (uint32_t b = 0; b < num_blocks; ++b) {
+        const double s = static_cast<double>(fp8_e4m3_decode(rec[data_bytes + b])) * sc_eff;
+        const uint8_t* p = rec + b * 8u;
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint8_t byte = p[i];
+            out[b * 16u + 2u * i]      = static_cast<double>(fp4_e2m1_decode(byte & 0x0Fu)) * s;
+            out[b * 16u + 2u * i + 1u] = static_cast<double>(fp4_e2m1_decode((byte >> 4u) & 0x0Fu)) * s;
+        }
+    }
+}
+
 // Exact FP64 NT GEMM reference: C[M, N] = A[M, K] * B[N, K]^T
 inline void ref_gemm_nt_f64(const double* A,
                             const double* B,
