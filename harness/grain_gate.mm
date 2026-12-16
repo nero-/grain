@@ -2,8 +2,10 @@
 #include "grain_ref.h"
 #include "grain_m1_gate.h"
 #include "grain_m2_gate.h"
+#include "grain_m2_w4_gate.h"
 #include "grain/abi/linear.h"
 #include "grain/abi/moe.h"
+#include "grain/abi/hybrid_sidecar.h"
 
 #include <algorithm>
 #include <cmath>
@@ -155,6 +157,24 @@ struct KernelSuite {
                 {"sliding_sink_decode_bf16", 128u}, {"sliding_sink_decode_fp8", 128u},
                 {"sliding_sink_decode_4o6", 128u}, {"sliding_sink_extend_bf16", 128u},
                 {"sliding_sink_extend_fp8", 128u}, {"sliding_sink_extend_4o6", 128u},
+            }},
+            // M2 Week 4 Hybrid (GDN FP32, QSA D=256, 4-stream HC, PLE) & DUO Sidecar kernels
+            {"kernels/hybrid/gdn_recurrence.metal", {
+                {"gdn_decode_step_fp32", 128u}, {"gdn_prefill_chunk_fp32", 128u},
+            }},
+            {"kernels/hybrid/qsa_attention.metal", {
+                {"qsa_decode_bf16_d256", 128u}, {"qsa_decode_fp8_d256", 128u},
+                {"qsa_decode_4o6_d256", 128u}, {"qsa_extend_bf16_d256", 128u},
+                {"qsa_extend_4o6_d256", 128u},
+            }},
+            {"kernels/hybrid/hc_mixer.metal", {
+                {"hc_4stream_pre_bf16", 256u}, {"hc_4stream_post_bf16", 256u},
+            }},
+            {"kernels/hybrid/ple_gather.metal", {
+                {"ple_gather_bf16", 256u}, {"ple_gather_mxfp4", 256u},
+            }},
+            {"kernels/sidecar/subspace_steer.metal", {
+                {"subspace_steer_bf16", 256u}, {"subspace_steer_residual_rmsnorm_bf16", 256u},
             }},
         };
 
@@ -1932,6 +1952,7 @@ int main(int argc, char** argv) {
         run_roofline_hook(ctx, suite, stats);
         grain::m1_gate::run_all_m1_gates(ctx, suite.psos, {stats.passed, stats.failed});
         grain::m2_gate::run_all_m2_gates(ctx, suite.psos, {stats.passed, stats.failed});
+        grain::m2_w4_gate::run_all_m2_w4_gates(ctx, suite.psos, {stats.passed, stats.failed});
 
         std::printf("\n========================================\n");
         std::printf("GRAIN 4-ARTIFACT GATE SUMMARY: %d PASSED, %d FAILED\n",

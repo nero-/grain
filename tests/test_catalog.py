@@ -18,8 +18,10 @@ from grain.specialize import (
     pack_fc2_scatter_params,
     pack_flash_prefill_params,
     pack_gather_rows_params,
+    pack_gdn_step_params,
     pack_gemm_params,
     pack_gpt_oss_swiglu_params,
+    pack_hc_mix_params,
     pack_kv_write_params,
     pack_logprobs_params,
     pack_moe_gemm_params,
@@ -28,15 +30,18 @@ from grain.specialize import (
     pack_paged_extend_params,
     pack_penalty_hist_params,
     pack_philox_sample_params,
+    pack_ple_gather_params,
     pack_pqa8_params,
     pack_qa8_params,
     pack_qk_norm_rope_params,
     pack_qmv_params,
+    pack_qsa_attn_params,
     pack_rmsnorm_params,
     pack_router_topk_params,
     pack_save_hidden_params,
     pack_sliding_sink_attn_params,
     pack_state_copy_params,
+    pack_subspace_steer_params,
     pack_swiglu_params,
     preprocess_msl,
     s_elems_for_bits,
@@ -77,9 +82,9 @@ def test_leaf_repo_zero_forbidden_imports() -> None:
 
 def test_all_catalog_kernels_and_entry_points_exist() -> None:
     """Every catalog entry maps to an existing `.metal` file containing every entry point."""
-    assert len(KERNEL_CATALOG) == 42
-    assert len(list_entry_points()) == 122
-    assert len(ABI_STRUCTS) == 28
+    assert len(KERNEL_CATALOG) == 47
+    assert len(list_entry_points()) == 135
+    assert len(ABI_STRUCTS) == 33
 
     all_eps = set(list_entry_points())
     for ep in (
@@ -105,8 +110,21 @@ def test_all_catalog_kernels_and_entry_points_exist() -> None:
         "sliding_sink_extend_bf16",
         "sliding_sink_extend_fp8",
         "sliding_sink_extend_4o6",
+        "gdn_decode_step_fp32",
+        "gdn_prefill_chunk_fp32",
+        "qsa_decode_bf16_d256",
+        "qsa_decode_fp8_d256",
+        "qsa_decode_4o6_d256",
+        "qsa_extend_bf16_d256",
+        "qsa_extend_4o6_d256",
+        "hc_4stream_pre_bf16",
+        "hc_4stream_post_bf16",
+        "ple_gather_bf16",
+        "ple_gather_mxfp4",
+        "subspace_steer_bf16",
+        "subspace_steer_residual_rmsnorm_bf16",
     ):
-        assert ep in all_eps, f"Expected Week 2/3 entry point {ep!r} in catalog"
+        assert ep in all_eps, f"Expected Week 2/3/4 entry point {ep!r} in catalog"
 
     for name, spec in KERNEL_CATALOG.items():
         path = kernel_path(name)
@@ -267,6 +285,35 @@ def test_abi_struct_packing_matches_c_headers() -> None:
     assert u_sink[:12] == (16, 4, 64, 8, 64, 4096, 4096, 64, 16, 64, 128, 1)
     assert u_sink[12] == pytest.approx(0.125, rel=1e-6)
     assert u_sink[15] == 0
+
+    b_gdn = pack_gdn_step_params(4, 16, 128, 128, 2048, 2048, 262144, 0, 8, 0)
+    assert len(b_gdn) == 48
+    assert struct.unpack("<12I", b_gdn) == (4, 16, 128, 128, 2048, 2048, 262144, 0, 8, 0, 0, 0)
+
+    b_qsa = pack_qsa_attn_params(16, 4, 16, 2, 256, 4096, 4096, 64, 32, 128, 8, 1, 0.0625, 1.0, 1.0)
+    assert len(b_qsa) == 64
+    u_qsa = struct.unpack("<12I3fI", b_qsa)
+    assert u_qsa[:12] == (16, 4, 16, 2, 256, 4096, 4096, 64, 32, 128, 8, 1)
+    assert u_qsa[12] == pytest.approx(0.0625, rel=1e-6)
+    assert u_qsa[15] == 0
+
+    b_hc = pack_hc_mix_params(8, 2048, 4, 2048, 2048)
+    assert len(b_hc) == 32
+    assert struct.unpack("<8I", b_hc) == (8, 2048, 4, 2048, 2048, 0, 0, 0)
+
+    b_ple = pack_ple_gather_params(8, 2048, 65536, 2048, 64, 2048, 1.5, 1)
+    assert len(b_ple) == 32
+    u_ple = struct.unpack("<6IfI", b_ple)
+    assert u_ple[:6] == (8, 2048, 65536, 2048, 64, 2048)
+    assert u_ple[6] == pytest.approx(1.5, rel=1e-6)
+    assert u_ple[7] == 1
+
+    b_steer = pack_subspace_steer_params(4, 2048, 2048, 2, 2048, 2048, 2048, 0, 0, 0, 1e-6, 2048)
+    assert len(b_steer) == 48
+    u_steer = struct.unpack("<10IfI", b_steer)
+    assert u_steer[:10] == (4, 2048, 2048, 2, 2048, 2048, 2048, 0, 0, 0)
+    assert u_steer[10] == pytest.approx(1e-6, rel=1e-6)
+    assert u_steer[11] == 2048
 
 
 def test_preprocess_msl_inlines_all_grain_headers() -> None:

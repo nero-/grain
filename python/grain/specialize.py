@@ -796,3 +796,154 @@ def pack_sliding_sink_attn_params(
         v_scale,
         0,
     )
+
+
+def pack_gdn_step_params(
+    b: int,
+    num_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    qkv_stride: int,
+    out_stride: int,
+    state_row_stride: int,
+    state_offset_f32: int,
+    num_state_rows: int,
+    is_prefill: int = 0,
+) -> bytes:
+    """Pack `GrainGdnStepParams` matching `include/grain/abi/hybrid_sidecar.h`."""
+    spec = ABI_STRUCTS["GrainGdnStepParams"]
+    return struct.pack(
+        spec.struct_format,
+        b,
+        num_heads,
+        head_k_dim,
+        head_v_dim,
+        qkv_stride,
+        out_stride,
+        state_row_stride,
+        state_offset_f32,
+        num_state_rows,
+        is_prefill,
+        0,
+        0,
+    )
+
+
+def pack_qsa_attn_params(
+    m: int,
+    b: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    q_stride: int,
+    o_stride: int,
+    page_tokens: int,
+    max_pages_per_seq: int,
+    num_pages: int,
+    top_k_pages: int,
+    has_output_gate: int,
+    sm_scale: float,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+) -> bytes:
+    """Pack `GrainQsaAttnParams` matching `include/grain/abi/hybrid_sidecar.h`."""
+    spec = ABI_STRUCTS["GrainQsaAttnParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        b,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        q_stride,
+        o_stride,
+        page_tokens,
+        max_pages_per_seq,
+        num_pages,
+        top_k_pages,
+        has_output_gate,
+        sm_scale,
+        k_scale,
+        v_scale,
+        0,
+    )
+
+
+def pack_hc_mix_params(
+    m: int,
+    h: int,
+    num_streams: int,
+    stream_stride: int,
+    out_stride: int,
+) -> bytes:
+    """Pack `GrainHcMixParams` matching `include/grain/abi/hybrid_sidecar.h`."""
+    spec = ABI_STRUCTS["GrainHcMixParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        h,
+        num_streams,
+        stream_stride,
+        out_stride,
+        0,
+        0,
+        0,
+    )
+
+
+def pack_ple_gather_params(
+    m: int,
+    h: int,
+    vocab_size: int,
+    table_stride: int,
+    scale_stride: int,
+    out_stride: int,
+    scale: float = 1.0,
+    add_to_out: int = 0,
+) -> bytes:
+    """Pack `GrainPleGatherParams` matching `include/grain/abi/hybrid_sidecar.h`."""
+    spec = ABI_STRUCTS["GrainPleGatherParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        h,
+        vocab_size,
+        table_stride,
+        scale_stride,
+        out_stride,
+        scale,
+        add_to_out,
+    )
+
+
+def pack_subspace_steer_params(
+    m: int,
+    h: int,
+    d_read: int,
+    rank: int,
+    in_stride: int,
+    out_stride: int,
+    read_stride: int = 0,
+    has_read_basis: int = 0,
+    has_row_gain: int = 0,
+    per_rank_strength: int = 0,
+    rms_eps: float = 0.0,
+    res_stride: int = 0,
+) -> bytes:
+    """Pack `GrainSubspaceSteerParams` matching `include/grain/abi/hybrid_sidecar.h`."""
+    spec = ABI_STRUCTS["GrainSubspaceSteerParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        h,
+        d_read,
+        rank,
+        in_stride,
+        out_stride,
+        read_stride,
+        has_read_basis,
+        has_row_gain,
+        per_rank_strength,
+        rms_eps,
+        res_stride,
+    )
