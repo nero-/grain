@@ -15,11 +15,15 @@ from grain.specialize import (
     pack_act_prep_params,
     pack_bandwidth_params,
     pack_completion_finalize_params,
+    pack_fc2_scatter_params,
     pack_flash_prefill_params,
     pack_gather_rows_params,
     pack_gemm_params,
+    pack_gpt_oss_swiglu_params,
     pack_kv_write_params,
     pack_logprobs_params,
+    pack_moe_gemm_params,
+    pack_nvfp4_params,
     pack_paged_decode_params,
     pack_paged_extend_params,
     pack_penalty_hist_params,
@@ -29,7 +33,9 @@ from grain.specialize import (
     pack_qk_norm_rope_params,
     pack_qmv_params,
     pack_rmsnorm_params,
+    pack_router_topk_params,
     pack_save_hidden_params,
+    pack_sliding_sink_attn_params,
     pack_state_copy_params,
     pack_swiglu_params,
     preprocess_msl,
@@ -71,13 +77,36 @@ def test_leaf_repo_zero_forbidden_imports() -> None:
 
 def test_all_catalog_kernels_and_entry_points_exist() -> None:
     """Every catalog entry maps to an existing `.metal` file containing every entry point."""
-    assert len(KERNEL_CATALOG) == 36
-    assert len(list_entry_points()) == 104
-    assert len(ABI_STRUCTS) == 22
+    assert len(KERNEL_CATALOG) == 42
+    assert len(list_entry_points()) == 122
+    assert len(ABI_STRUCTS) == 28
 
     all_eps = set(list_entry_points())
-    for ep in ("paged_kv_write_4o6", "paged_decode_4o6", "paged_extend_4o6", "flash_prefill_nax_4o6"):
-        assert ep in all_eps, f"Expected 4o6kv entry point {ep!r} in catalog"
+    for ep in (
+        "paged_kv_write_4o6",
+        "paged_decode_4o6",
+        "paged_extend_4o6",
+        "flash_prefill_nax_4o6",
+        "router_topk_f32",
+        "moe_mxfp4_decode_bm1",
+        "moe_mxfp4_prefill",
+        "moe_w4a8_longk_decode",
+        "moe_w4a8_longk_prefill",
+        "fc2_scatter_add_bf16",
+        "gpt_oss_swiglu_clamp",
+        "qmv4_nvfp4_bm1",
+        "qmv4_nvfp4_bm2",
+        "qmv4_nvfp4_bm4",
+        "gemm_nvfp4_w4a16_64x64",
+        "gemm_nvfp4_w4a16_128x64",
+        "sliding_sink_decode_bf16",
+        "sliding_sink_decode_fp8",
+        "sliding_sink_decode_4o6",
+        "sliding_sink_extend_bf16",
+        "sliding_sink_extend_fp8",
+        "sliding_sink_extend_4o6",
+    ):
+        assert ep in all_eps, f"Expected Week 2/3 entry point {ep!r} in catalog"
 
     for name, spec in KERNEL_CATALOG.items():
         path = kernel_path(name)
@@ -206,6 +235,38 @@ def test_abi_struct_packing_matches_c_headers() -> None:
     assert len(pack_philox_sample_params(4, 4, 151936, 151936, 151936, 4748)) == 32
     assert len(pack_logprobs_params(4, 4, 8, 0, 151936, 151936, 20)) == 32
     assert len(pack_completion_finalize_params(4, 4, 8, 1, -1)) == 24
+
+    b_router = pack_router_topk_params(8, 32, 4, 32, 0, 1, 1)
+    assert len(b_router) == 32
+    assert struct.unpack("<8I", b_router) == (8, 32, 4, 32, 0, 1, 1, 0)
+
+    b_moe = pack_moe_gemm_params(1, 5760, 2880, 2880, 3072, 96, 5760, 32, 4, 32, 90, 1)
+    assert len(b_moe) == 48
+    assert struct.unpack("<12I", b_moe) == (1, 5760, 2880, 2880, 3072, 96, 5760, 32, 4, 32, 90, 1)
+
+    b_scatter = pack_fc2_scatter_params(8, 2880, 4, 2880, 2880, 1)
+    assert len(b_scatter) == 32
+    assert struct.unpack("<8I", b_scatter) == (8, 2880, 4, 2880, 2880, 1, 0, 0)
+
+    b_oss_swiglu = pack_gpt_oss_swiglu_params(16, 2880, 5760, 2880, 2880, 1, 1.702, 7.0)
+    assert len(b_oss_swiglu) == 32
+    u_oss = struct.unpack("<6I2f", b_oss_swiglu)
+    assert u_oss[:6] == (16, 2880, 5760, 2880, 2880, 1)
+    assert u_oss[6] == pytest.approx(1.702, rel=1e-6)
+    assert u_oss[7] == pytest.approx(7.0, rel=1e-6)
+
+    b_nvfp4 = pack_nvfp4_params(64, 4096, 2880, 2880, 3072, 192, 4096, 0.25)
+    assert len(b_nvfp4) == 32
+    u_nv = struct.unpack("<7If", b_nvfp4)
+    assert u_nv[:7] == (64, 4096, 2880, 2880, 3072, 192, 4096)
+    assert u_nv[7] == pytest.approx(0.25, rel=1e-6)
+
+    b_sink = pack_sliding_sink_attn_params(16, 4, 64, 8, 64, 4096, 4096, 64, 16, 64, 128, 1, 0.125, 1.0, 1.0)
+    assert len(b_sink) == 64
+    u_sink = struct.unpack("<12I3fI", b_sink)
+    assert u_sink[:12] == (16, 4, 64, 8, 64, 4096, 4096, 64, 16, 64, 128, 1)
+    assert u_sink[12] == pytest.approx(0.125, rel=1e-6)
+    assert u_sink[15] == 0
 
 
 def test_preprocess_msl_inlines_all_grain_headers() -> None:

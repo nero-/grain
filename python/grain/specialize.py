@@ -631,3 +631,168 @@ def pack_completion_finalize_params(
     """Pack `GrainCompletionFinalizeParams` matching `include/grain/abi/sampling.h`."""
     spec = ABI_STRUCTS["GrainCompletionFinalizeParams"]
     return struct.pack(spec.struct_format, b, c, t, verification_width, draft_cache_consumed)
+
+
+def pack_router_topk_params(
+    m: int,
+    num_experts: int,
+    top_k: int,
+    logits_stride: int,
+    softmax_before_topk: int = 0,
+    normalize_weights: int = 1,
+    has_bias: int = 0,
+) -> bytes:
+    """Pack `GrainRouterTopkParams` matching `include/grain/abi/moe.h`."""
+    spec = ABI_STRUCTS["GrainRouterTopkParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        num_experts,
+        top_k,
+        logits_stride,
+        softmax_before_topk,
+        normalize_weights,
+        has_bias,
+        0,
+    )
+
+
+def pack_moe_gemm_params(
+    m: int,
+    n: int,
+    k: int,
+    a_stride: int,
+    b_stride: int,
+    b_scale_stride: int,
+    c_stride: int,
+    num_experts: int,
+    top_k: int,
+    group_size: int = 32,
+    num_groups: int | None = None,
+    has_bias: int = 0,
+) -> bytes:
+    """Pack `GrainMoeGemmParams` matching `include/grain/abi/moe.h`."""
+    if group_size <= 0 or (k % group_size) != 0:
+        raise ValueError(f"K ({k}) must be divisible by positive group_size ({group_size})")
+    groups = (k // group_size) if num_groups is None else num_groups
+    spec = ABI_STRUCTS["GrainMoeGemmParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        n,
+        k,
+        a_stride,
+        b_stride,
+        b_scale_stride,
+        c_stride,
+        num_experts,
+        top_k,
+        group_size,
+        groups,
+        has_bias,
+    )
+
+
+def pack_fc2_scatter_params(
+    m: int,
+    h: int,
+    top_k: int,
+    in_stride: int,
+    out_stride: int,
+    has_bias: int = 0,
+) -> bytes:
+    """Pack `GrainFc2ScatterParams` matching `include/grain/abi/moe.h`."""
+    spec = ABI_STRUCTS["GrainFc2ScatterParams"]
+    return struct.pack(spec.struct_format, m, h, top_k, in_stride, out_stride, has_bias, 0, 0)
+
+
+def pack_gpt_oss_swiglu_params(
+    m: int,
+    intermediate: int,
+    gate_stride: int,
+    up_stride: int,
+    out_stride: int,
+    interleaved: int = 0,
+    alpha: float = 1.702,
+    limit: float = 7.0,
+) -> bytes:
+    """Pack `GrainGptOssSwigluParams` matching `include/grain/abi/moe.h`."""
+    spec = ABI_STRUCTS["GrainGptOssSwigluParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        intermediate,
+        gate_stride,
+        up_stride,
+        out_stride,
+        interleaved,
+        alpha,
+        limit,
+    )
+
+
+def pack_nvfp4_params(
+    m: int,
+    n: int,
+    k: int,
+    a_stride: int,
+    b_stride: int,
+    b_scale_stride: int,
+    c_stride: int,
+    global_scale: float = 1.0,
+) -> bytes:
+    """Pack `GrainNvfp4Params` matching `include/grain/abi/moe.h`."""
+    if k <= 0 or (k % 32) != 0:
+        raise ValueError(f"NVFP4 K must be a positive multiple of 32, got {k}")
+    spec = ABI_STRUCTS["GrainNvfp4Params"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        n,
+        k,
+        a_stride,
+        b_stride,
+        b_scale_stride,
+        c_stride,
+        global_scale,
+    )
+
+
+def pack_sliding_sink_attn_params(
+    m: int,
+    b: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    q_stride: int,
+    o_stride: int,
+    page_tokens: int,
+    max_pages_per_seq: int,
+    num_pages: int,
+    window_size: int,
+    has_sinks: int,
+    sm_scale: float,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+) -> bytes:
+    """Pack `GrainSlidingSinkAttnParams` matching `include/grain/abi/moe.h`."""
+    spec = ABI_STRUCTS["GrainSlidingSinkAttnParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        b,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        q_stride,
+        o_stride,
+        page_tokens,
+        max_pages_per_seq,
+        num_pages,
+        window_size,
+        has_sinks,
+        sm_scale,
+        k_scale,
+        v_scale,
+        0,
+    )

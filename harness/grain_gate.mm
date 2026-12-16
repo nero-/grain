@@ -1,7 +1,9 @@
 #include "grain_metal4.h"
 #include "grain_ref.h"
 #include "grain_m1_gate.h"
+#include "grain_m2_gate.h"
 #include "grain/abi/linear.h"
+#include "grain/abi/moe.h"
 
 #include <algorithm>
 #include <cmath>
@@ -134,6 +136,26 @@ struct KernelSuite {
             {"kernels/sampling/philox_sample.metal", {{"philox_sample_f32", 256u}}},
             {"kernels/sampling/logprobs_topk.metal", {{"logprobs_topk_f32", 256u}}},
             {"kernels/sampling/completion_finalize.metal", {{"completion_finalize_abi6", 32u}}},
+            // M2 Week 3 MoE, NVFP4 W4A16 & Sliding-Window + Attention-Sink kernels
+            {"kernels/moe/router_topk.metal", {{"router_topk_f32", 128u}}},
+            {"kernels/moe/moe_mxfp4.metal", {
+                {"moe_mxfp4_decode_bm1", 128u}, {"moe_mxfp4_prefill", 128u},
+            }},
+            {"kernels/moe/moe_w4a8_longk.metal", {
+                {"moe_w4a8_longk_decode", 128u}, {"moe_w4a8_longk_prefill", 128u},
+            }},
+            {"kernels/moe/fc2_scatter.metal", {
+                {"fc2_scatter_add_bf16", 256u}, {"gpt_oss_swiglu_clamp", 256u},
+            }},
+            {"kernels/linear/nvfp4_w4a16.metal", {
+                {"qmv4_nvfp4_bm1", 128u}, {"qmv4_nvfp4_bm2", 128u}, {"qmv4_nvfp4_bm4", 128u},
+                {"gemm_nvfp4_w4a16_64x64", 128u}, {"gemm_nvfp4_w4a16_128x64", 128u},
+            }},
+            {"kernels/attention/sliding_sink_attn.metal", {
+                {"sliding_sink_decode_bf16", 128u}, {"sliding_sink_decode_fp8", 128u},
+                {"sliding_sink_decode_4o6", 128u}, {"sliding_sink_extend_bf16", 128u},
+                {"sliding_sink_extend_fp8", 128u}, {"sliding_sink_extend_4o6", 128u},
+            }},
         };
 
         for (const auto& f : files) {
@@ -1909,6 +1931,7 @@ int main(int argc, char** argv) {
         // -------------------------------------------------------------------
         run_roofline_hook(ctx, suite, stats);
         grain::m1_gate::run_all_m1_gates(ctx, suite.psos, {stats.passed, stats.failed});
+        grain::m2_gate::run_all_m2_gates(ctx, suite.psos, {stats.passed, stats.failed});
 
         std::printf("\n========================================\n");
         std::printf("GRAIN 4-ARTIFACT GATE SUMMARY: %d PASSED, %d FAILED\n",
