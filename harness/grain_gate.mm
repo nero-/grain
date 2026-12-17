@@ -3,9 +3,11 @@
 #include "grain_m1_gate.h"
 #include "grain_m2_gate.h"
 #include "grain_m2_w4_gate.h"
+#include "grain_m3_gate.h"
 #include "grain/abi/linear.h"
 #include "grain/abi/moe.h"
 #include "grain/abi/hybrid_sidecar.h"
+#include "grain/abi/m3_spec_loop.h"
 
 #include <algorithm>
 #include <cmath>
@@ -175,6 +177,36 @@ struct KernelSuite {
             }},
             {"kernels/sidecar/subspace_steer.metal", {
                 {"subspace_steer_bf16", 256u}, {"subspace_steer_residual_rmsnorm_bf16", 256u},
+            }},
+            // M3 Looped-Core Inkling-2-Mini + SiTU NVFP4 MoE + Ring Verify #120 + DFlash2 + MTP/DSpark
+            {"kernels/loop/attn_res.metal", {{"attn_res_mix_bf16", 256u}}},
+            {"kernels/loop/sconv.metal", {
+                {"sconv_step_bf16", 256u}, {"sconv_prefill_bf16", 256u},
+            }},
+            {"kernels/loop/loop_controller.metal", {
+                {"loop_controller_gate_bf16", 256u},
+                {"qk_l2_clip_value_norm_bf16", 128u},
+                {"logit_softcap_bf16_to_f32", 256u},
+            }},
+            {"kernels/moe/situ_moe.metal", {
+                {"router_topk_bias_bf16", 128u},
+                {"situ_activation_bf16", 256u},
+                {"moe_nvfp4_w4a16_decode_bm1", 128u},
+                {"moe_nvfp4_w4a16_prefill", 128u},
+            }},
+            {"kernels/spec/ring_verify.metal", {
+                {"ring_verify_accept", 256u},
+                {"ring_commit_advance", 32u},
+                {"ring_rollback_discard", 32u},
+            }},
+            {"kernels/spec/dflash2_draft.metal", {
+                {"dflash2_context_fuse_bf16", 256u},
+                {"dflash2_embed_norm_mask_bf16", 256u},
+                {"dflash2_shortlist_select_f32", 256u},
+            }},
+            {"kernels/spec/mtp_dspark.metal", {
+                {"mtp_fuse_embed_hidden_bf16", 128u},
+                {"dspark_markov_step_bf16", 256u},
             }},
         };
 
@@ -1953,6 +1985,7 @@ int main(int argc, char** argv) {
         grain::m1_gate::run_all_m1_gates(ctx, suite.psos, {stats.passed, stats.failed});
         grain::m2_gate::run_all_m2_gates(ctx, suite.psos, {stats.passed, stats.failed});
         grain::m2_w4_gate::run_all_m2_w4_gates(ctx, suite.psos, {stats.passed, stats.failed});
+        grain::m3_gate::run_all_m3_gates(ctx, suite.psos, {stats.passed, stats.failed});
 
         std::printf("\n========================================\n");
         std::printf("GRAIN 4-ARTIFACT GATE SUMMARY: %d PASSED, %d FAILED\n",

@@ -947,3 +947,249 @@ def pack_subspace_steer_params(
         rms_eps,
         res_stride,
     )
+
+
+def pack_attn_res_params(
+    m: int,
+    h: int,
+    num_sources: int,
+    eps: float = 1e-6,
+    query_stride: int | None = None,
+    src_stride: int | None = None,
+    out_stride: int | None = None,
+) -> bytes:
+    """Pack `GrainAttnResParams` matching `include/grain/abi/m3_spec_loop.h`."""
+    spec = ABI_STRUCTS["GrainAttnResParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        h,
+        num_sources,
+        eps,
+        h if query_stride is None else query_stride,
+        h if src_stride is None else src_stride,
+        h if out_stride is None else out_stride,
+        0,
+    )
+
+
+def pack_sconv_params(
+    b: int,
+    t: int,
+    d: int,
+    kernel_size: int = 4,
+    is_dynamic: int = 0,
+    state_stride_rows: int = 3,
+    null_row_index: int = 0,
+    num_state_rows: int = 16,
+    in_stride: int | None = None,
+    out_stride: int | None = None,
+) -> bytes:
+    """Pack `GrainSconvParams` matching `include/grain/abi/m3_spec_loop.h`."""
+    spec = ABI_STRUCTS["GrainSconvParams"]
+    return struct.pack(
+        spec.struct_format,
+        b,
+        t,
+        d,
+        kernel_size,
+        is_dynamic,
+        state_stride_rows,
+        null_row_index,
+        num_state_rows,
+        d if in_stride is None else in_stride,
+        d if out_stride is None else out_stride,
+        0,
+        0,
+    )
+
+
+def pack_loop_controller_params(
+    m: int,
+    h: int,
+    pass_idx: int = 0,
+    rank: int = 64,
+    eps: float = 1e-6,
+    qk_clip_threshold: float = 0.0,
+    rel_clip_threshold: float = 0.0,
+    softcap: float = 30.0,
+    num_q_heads: int = 0,
+    num_kv_heads: int = 0,
+    head_dim: int = 0,
+    vocab_size: int = 0,
+    valid_vocab_size: int = 0,
+    in_stride: int | None = None,
+    out_stride: int | None = None,
+    flags: int = 0,
+) -> bytes:
+    """Pack `GrainLoopControllerParams` matching `include/grain/abi/m3_spec_loop.h`."""
+    spec = ABI_STRUCTS["GrainLoopControllerParams"]
+    default_stride = vocab_size if vocab_size > 0 else h
+    return struct.pack(
+        spec.struct_format,
+        m,
+        h,
+        pass_idx,
+        rank,
+        eps,
+        qk_clip_threshold,
+        rel_clip_threshold,
+        softcap,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        vocab_size,
+        valid_vocab_size,
+        default_stride if in_stride is None else in_stride,
+        default_stride if out_stride is None else out_stride,
+        flags,
+    )
+
+
+def pack_situ_moe_params(
+    m: int,
+    n: int,
+    k: int,
+    num_experts: int,
+    top_k: int,
+    has_router_bias: int = 0,
+    scale_group_size: int = 16,
+    k_padded: int | None = None,
+    a_stride: int | None = None,
+    b_scale_stride: int | None = None,
+    c_stride: int | None = None,
+    use_sigmoid: int = 1,
+    normalize_weights: int = 1,
+    has_expert_bias: int = 0,
+    fused_w13: int = 0,
+) -> bytes:
+    """Pack `GrainSituMoeParams` matching `include/grain/abi/m3_spec_loop.h`."""
+    if scale_group_size not in (16, 32):
+        raise ValueError(f"scale_group_size must be 16 or 32, got {scale_group_size}")
+    kp = s_elems_for_bits(k, 4) if k_padded is None else k_padded
+    bs = (kp // scale_group_size) if b_scale_stride is None else b_scale_stride
+    spec = ABI_STRUCTS["GrainSituMoeParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        n,
+        k,
+        num_experts,
+        top_k,
+        has_router_bias,
+        scale_group_size,
+        kp,
+        k if a_stride is None else a_stride,
+        bs,
+        n if c_stride is None else c_stride,
+        use_sigmoid,
+        normalize_weights,
+        has_expert_bias,
+        fused_w13,
+        0,
+    )
+
+
+def pack_ring_verify_params(
+    b: int,
+    max_draft_tokens: int = 7,
+    ring_capacity: int = 10,
+    vocab_size: int = 200192,
+    valid_vocab_size: int = 200058,
+    temperature: float = 0.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    null_row_index: int = 0,
+    logits_stride: int | None = None,
+    num_state_rows: int = 16,
+) -> bytes:
+    """Pack `GrainRingVerifyParams` matching `include/grain/abi/m3_spec_loop.h`."""
+    spec = ABI_STRUCTS["GrainRingVerifyParams"]
+    return struct.pack(
+        spec.struct_format,
+        b,
+        max_draft_tokens,
+        ring_capacity,
+        vocab_size,
+        valid_vocab_size,
+        temperature,
+        top_k,
+        top_p,
+        null_row_index,
+        vocab_size if logits_stride is None else logits_stride,
+        num_state_rows,
+        0,
+    )
+
+
+def pack_dflash2_params(
+    b: int,
+    block_size: int = 8,
+    h: int = 2304,
+    num_target_layers: int = 4,
+    vocab_size: int = 200192,
+    valid_vocab_size: int = 200058,
+    selector_rank: int = 256,
+    selector_top_k: int = 16,
+    final_logit_softcapping: float = 30.0,
+    softcap_after_correction: int = 1,
+    mask_token_id: int = 200057,
+    eps: float = 1e-6,
+    in_stride: int | None = None,
+    out_stride: int | None = None,
+    logits_stride: int | None = None,
+) -> bytes:
+    """Pack `GrainDflash2Params` matching `include/grain/abi/m3_spec_loop.h`."""
+    spec = ABI_STRUCTS["GrainDflash2Params"]
+    return struct.pack(
+        spec.struct_format,
+        b,
+        block_size,
+        h,
+        num_target_layers,
+        vocab_size,
+        valid_vocab_size,
+        selector_rank,
+        selector_top_k,
+        final_logit_softcapping,
+        softcap_after_correction,
+        mask_token_id,
+        eps,
+        h if in_stride is None else in_stride,
+        h if out_stride is None else out_stride,
+        selector_rank if logits_stride is None else logits_stride,
+        0,
+    )
+
+
+def pack_mtp_dspark_params(
+    b: int,
+    block_size: int = 8,
+    h: int = 2048,
+    markov_rank: int = 256,
+    vocab_size: int = 200192,
+    valid_vocab_size: int = 200058,
+    eps: float = 1e-6,
+    final_logit_softcapping: float = 30.0,
+    in_stride: int | None = None,
+    out_stride: int | None = None,
+    num_state_rows: int = 16,
+    null_row_index: int = 0,
+) -> bytes:
+    """Pack `GrainMtpDsparkParams` matching `include/grain/abi/m3_spec_loop.h`."""
+    spec = ABI_STRUCTS["GrainMtpDsparkParams"]
+    return struct.pack(
+        spec.struct_format,
+        b,
+        block_size,
+        h,
+        markov_rank,
+        vocab_size,
+        valid_vocab_size,
+        eps,
+        final_logit_softcapping,
+        h if in_stride is None else in_stride,
+        h if out_stride is None else out_stride,
+        num_state_rows,
+        null_row_index,
+    )

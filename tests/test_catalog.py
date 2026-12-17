@@ -13,8 +13,10 @@ from grain.catalog import ABI_STRUCTS, KERNEL_CATALOG, kernel_path, list_entry_p
 from grain.specialize import (
     align_up,
     pack_act_prep_params,
+    pack_attn_res_params,
     pack_bandwidth_params,
     pack_completion_finalize_params,
+    pack_dflash2_params,
     pack_fc2_scatter_params,
     pack_flash_prefill_params,
     pack_gather_rows_params,
@@ -24,7 +26,9 @@ from grain.specialize import (
     pack_hc_mix_params,
     pack_kv_write_params,
     pack_logprobs_params,
+    pack_loop_controller_params,
     pack_moe_gemm_params,
+    pack_mtp_dspark_params,
     pack_nvfp4_params,
     pack_paged_decode_params,
     pack_paged_extend_params,
@@ -36,9 +40,12 @@ from grain.specialize import (
     pack_qk_norm_rope_params,
     pack_qmv_params,
     pack_qsa_attn_params,
+    pack_ring_verify_params,
     pack_rmsnorm_params,
     pack_router_topk_params,
     pack_save_hidden_params,
+    pack_sconv_params,
+    pack_situ_moe_params,
     pack_sliding_sink_attn_params,
     pack_state_copy_params,
     pack_subspace_steer_params,
@@ -82,9 +89,9 @@ def test_leaf_repo_zero_forbidden_imports() -> None:
 
 def test_all_catalog_kernels_and_entry_points_exist() -> None:
     """Every catalog entry maps to an existing `.metal` file containing every entry point."""
-    assert len(KERNEL_CATALOG) == 47
-    assert len(list_entry_points()) == 135
-    assert len(ABI_STRUCTS) == 33
+    assert len(KERNEL_CATALOG) == 54
+    assert len(list_entry_points()) == 153
+    assert len(ABI_STRUCTS) == 40
 
     all_eps = set(list_entry_points())
     for ep in (
@@ -123,6 +130,24 @@ def test_all_catalog_kernels_and_entry_points_exist() -> None:
         "ple_gather_mxfp4",
         "subspace_steer_bf16",
         "subspace_steer_residual_rmsnorm_bf16",
+        "attn_res_mix_bf16",
+        "sconv_step_bf16",
+        "sconv_prefill_bf16",
+        "loop_controller_gate_bf16",
+        "qk_l2_clip_value_norm_bf16",
+        "logit_softcap_bf16_to_f32",
+        "router_topk_bias_bf16",
+        "situ_activation_bf16",
+        "moe_nvfp4_w4a16_decode_bm1",
+        "moe_nvfp4_w4a16_prefill",
+        "ring_verify_accept",
+        "ring_commit_advance",
+        "ring_rollback_discard",
+        "dflash2_context_fuse_bf16",
+        "dflash2_embed_norm_mask_bf16",
+        "dflash2_shortlist_select_f32",
+        "mtp_fuse_embed_hidden_bf16",
+        "dspark_markov_step_bf16",
     ):
         assert ep in all_eps, f"Expected Week 2/3/4 entry point {ep!r} in catalog"
 
@@ -314,6 +339,58 @@ def test_abi_struct_packing_matches_c_headers() -> None:
     assert u_steer[:10] == (4, 2048, 2048, 2, 2048, 2048, 2048, 0, 0, 0)
     assert u_steer[10] == pytest.approx(1e-6, rel=1e-6)
     assert u_steer[11] == 2048
+
+    b_attn_res = pack_attn_res_params(8, 2304, 12, 1e-6, 2304, 2304, 2304)
+    assert len(b_attn_res) == 32
+    u_ar = struct.unpack("<3If4I", b_attn_res)
+    assert u_ar[:3] == (8, 2304, 12)
+    assert u_ar[3] == pytest.approx(1e-6, rel=1e-6)
+    assert u_ar[4:] == (2304, 2304, 2304, 0)
+
+    b_sconv = pack_sconv_params(4, 8, 2304, 4, 1, 3, 0, 16, 2304, 2304)
+    assert len(b_sconv) == 48
+    assert struct.unpack("<12I", b_sconv) == (4, 8, 2304, 4, 1, 3, 0, 16, 2304, 2304, 0, 0)
+
+    b_lc = pack_loop_controller_params(
+        8, 2304, 2, 128, 1e-6, 10.0, 8.0, 30.0, 16, 2, 128, 200192, 200058, 2304, 2304, 1
+    )
+    assert len(b_lc) == 64
+    u_lc = struct.unpack("<4I4f8I", b_lc)
+    assert u_lc[:4] == (8, 2304, 2, 128)
+    assert u_lc[7] == pytest.approx(30.0, rel=1e-6)
+    assert u_lc[8:] == (16, 2, 128, 200192, 200058, 2304, 2304, 1)
+
+    b_situ = pack_situ_moe_params(4, 2048, 2304, 64, 6, 1, 16, 2304, 2304, 144, 2048, 1, 1, 0, 1)
+    assert len(b_situ) == 64
+    assert struct.unpack("<16I", b_situ) == (
+        4, 2048, 2304, 64, 6, 1, 16, 2304, 2304, 144, 2048, 1, 1, 0, 1, 0
+    )
+
+    b_rv = pack_ring_verify_params(4, 7, 10, 200192, 200058, 0.7, 32, 0.9, 0, 200192, 16)
+    assert len(b_rv) == 48
+    u_rv = struct.unpack("<5IfIf4I", b_rv)
+    assert u_rv[:5] == (4, 7, 10, 200192, 200058)
+    assert u_rv[5] == pytest.approx(0.7, rel=1e-6)
+    assert u_rv[6] == 32
+    assert u_rv[7] == pytest.approx(0.9, rel=1e-6)
+    assert u_rv[8:] == (0, 200192, 16, 0)
+
+    b_df2 = pack_dflash2_params(4, 8, 2304, 4, 200192, 200058, 256, 16, 30.0, 1, 200057, 1e-6, 2304, 9216, 256)
+    assert len(b_df2) == 64
+    u_df2 = struct.unpack("<8If2If4I", b_df2)
+    assert u_df2[:8] == (4, 8, 2304, 4, 200192, 200058, 256, 16)
+    assert u_df2[8] == pytest.approx(30.0, rel=1e-6)
+    assert u_df2[9:11] == (1, 200057)
+    assert u_df2[11] == pytest.approx(1e-6, rel=1e-6)
+    assert u_df2[12:] == (2304, 9216, 256, 0)
+
+    b_mtp = pack_mtp_dspark_params(4, 8, 2048, 256, 200192, 200058, 1e-6, 30.0, 2048, 2048, 16, 0)
+    assert len(b_mtp) == 48
+    u_mtp = struct.unpack("<6I2f4I", b_mtp)
+    assert u_mtp[:6] == (4, 8, 2048, 256, 200192, 200058)
+    assert u_mtp[6] == pytest.approx(1e-6, rel=1e-6)
+    assert u_mtp[7] == pytest.approx(30.0, rel=1e-6)
+    assert u_mtp[8:] == (2048, 2048, 16, 0)
 
 
 def test_preprocess_msl_inlines_all_grain_headers() -> None:
