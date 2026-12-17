@@ -1193,3 +1193,180 @@ def pack_mtp_dspark_params(
         num_state_rows,
         null_row_index,
     )
+
+
+def pack_moe_grouped_nax_params(
+    m: int,
+    n: int,
+    k: int,
+    num_experts: int,
+    top_k: int,
+    tile_m: int = 64,
+    max_tiles: int | None = None,
+    a_stride: int | None = None,
+    b_stride: int | None = None,
+    b_scale_stride: int | None = None,
+    c_stride: int | None = None,
+    a_indexed_by_token: int = 1,
+    s2_per_half: int = 0,
+    act_mode: int = 0,
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
+    bits: int = 4,
+) -> bytes:
+    """Pack `GrainMoeGroupedNaxParams` matching `include/grain/abi/moe.h`."""
+    if tile_m <= 0 or tile_m > 64:
+        raise ValueError(f"tile_m must be in [1, 64], got {tile_m}")
+    bs_elems = s_elems_for_bits(k, bits) if b_stride is None else b_stride
+    group_sz = 16 if bits == 4 else 32
+    sc_stride = (bs_elems // group_sz) if b_scale_stride is None else b_scale_stride
+    mt = (div_ceil(m * top_k, tile_m) + num_experts) if max_tiles is None else max_tiles
+    spec = ABI_STRUCTS["GrainMoeGroupedNaxParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        n,
+        k,
+        num_experts,
+        top_k,
+        tile_m,
+        mt,
+        k if a_stride is None else a_stride,
+        bs_elems,
+        sc_stride,
+        (n // 2 if act_mode != 0 else n) if c_stride is None else c_stride,
+        a_indexed_by_token,
+        s2_per_half,
+        act_mode,
+        gate_softcap,
+        up_softcap,
+    )
+
+
+def pack_gdn_prefill_params(
+    m: int,
+    num_k_heads: int = 16,
+    num_v_heads: int = 32,
+    head_k_dim: int = 128,
+    head_v_dim: int = 128,
+    conv_channels: int | None = None,
+    qk_stride: int | None = None,
+    v_stride: int | None = None,
+    state_row_stride_f32: int = 0,
+    s_offset_f32: int = 0,
+    conv_offset_bf16: int = 0,
+    num_state_rows: int = 16,
+    decay_is_log: int = 0,
+    has_gated_rmsnorm: int = 0,
+    gate_mode: int = 0,
+    rms_eps: float = 1e-6,
+) -> bytes:
+    """Pack `GrainGdnPrefillParams` matching `include/grain/abi/hybrid_sidecar.h`."""
+    cc = (2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim) if conv_channels is None else conv_channels
+    spec = ABI_STRUCTS["GrainGdnPrefillParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        num_k_heads,
+        num_v_heads,
+        head_k_dim,
+        head_v_dim,
+        cc,
+        (num_k_heads * head_k_dim) if qk_stride is None else qk_stride,
+        (num_v_heads * head_v_dim) if v_stride is None else v_stride,
+        state_row_stride_f32,
+        s_offset_f32,
+        conv_offset_bf16,
+        num_state_rows,
+        decay_is_log,
+        has_gated_rmsnorm,
+        gate_mode,
+        rms_eps,
+    )
+
+
+def pack_flash_prefill_qsa_params(
+    m: int,
+    num_q_heads: int = 16,
+    num_kv_heads: int = 2,
+    head_dim: int = 256,
+    q_stride: int | None = None,
+    gate_stride: int | None = None,
+    o_stride: int | None = None,
+    page_tokens: int = 64,
+    max_pages_per_seq: int = 512,
+    num_pages: int = 512,
+    is_paged: int = 1,
+    has_output_gate: int = 1,
+    sm_scale: float | None = None,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    k_heads_stride: int = 0,
+) -> bytes:
+    """Pack `GrainFlashPrefillQsaParams` matching `include/grain/abi/attention.h`."""
+    qs = (num_q_heads * head_dim) if q_stride is None else q_stride
+    gs = qs if gate_stride is None else gate_stride
+    os_ = qs if o_stride is None else o_stride
+    sc = (head_dim**-0.5) if sm_scale is None else sm_scale
+    spec = ABI_STRUCTS["GrainFlashPrefillQsaParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        qs,
+        gs,
+        os_,
+        page_tokens,
+        max_pages_per_seq,
+        num_pages,
+        is_paged,
+        has_output_gate,
+        sc,
+        k_scale,
+        v_scale,
+        k_heads_stride,
+    )
+
+
+def pack_flash_prefill_rel_sink_params(
+    m: int,
+    num_q_heads: int = 24,
+    num_kv_heads: int = 8,
+    head_dim: int = 128,
+    d_rel: int = 16,
+    rel_extent: int = 1024,
+    is_local: int = 1,
+    window_size: int = 1024,
+    kv_cap: int = 1024,
+    page_tokens: int = 128,
+    max_pages_per_seq: int = 512,
+    num_pages: int = 512,
+    sm_scale: float | None = None,
+    log_alpha: float = 0.0,
+    log_floor: int = 128,
+    flags: int = 5,
+) -> bytes:
+    """Pack `GrainFlashPrefillRelSinkParams` matching `include/grain/abi/attention.h`."""
+    sc = (head_dim**-0.5) if sm_scale is None else sm_scale
+    spec = ABI_STRUCTS["GrainFlashPrefillRelSinkParams"]
+    return struct.pack(
+        spec.struct_format,
+        m,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        d_rel,
+        rel_extent,
+        is_local,
+        window_size,
+        kv_cap,
+        page_tokens,
+        max_pages_per_seq,
+        num_pages,
+        sc,
+        log_alpha,
+        log_floor,
+        flags,
+    )

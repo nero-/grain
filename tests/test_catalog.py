@@ -19,7 +19,10 @@ from grain.specialize import (
     pack_dflash2_params,
     pack_fc2_scatter_params,
     pack_flash_prefill_params,
+    pack_flash_prefill_qsa_params,
+    pack_flash_prefill_rel_sink_params,
     pack_gather_rows_params,
+    pack_gdn_prefill_params,
     pack_gdn_step_params,
     pack_gemm_params,
     pack_gpt_oss_swiglu_params,
@@ -28,6 +31,7 @@ from grain.specialize import (
     pack_logprobs_params,
     pack_loop_controller_params,
     pack_moe_gemm_params,
+    pack_moe_grouped_nax_params,
     pack_mtp_dspark_params,
     pack_nvfp4_params,
     pack_paged_decode_params,
@@ -89,9 +93,9 @@ def test_leaf_repo_zero_forbidden_imports() -> None:
 
 def test_all_catalog_kernels_and_entry_points_exist() -> None:
     """Every catalog entry maps to an existing `.metal` file containing every entry point."""
-    assert len(KERNEL_CATALOG) == 54
-    assert len(list_entry_points()) == 153
-    assert len(ABI_STRUCTS) == 40
+    assert len(KERNEL_CATALOG) == 56
+    assert len(list_entry_points()) == 175
+    assert len(ABI_STRUCTS) == 44
 
     all_eps = set(list_entry_points())
     for ep in (
@@ -148,6 +152,21 @@ def test_all_catalog_kernels_and_entry_points_exist() -> None:
         "dflash2_shortlist_select_f32",
         "mtp_fuse_embed_hidden_bf16",
         "dspark_markov_step_bf16",
+        "gemm_bf16_out_64x64",
+        "gemm_bf16_out_128x64",
+        "gemm_mxfp8_w8a16_nax_64x64_bf16",
+        "gemm_mxfp8_w8a16_nax_128x64_bf16",
+        "gemm_mxfp8_w8a16_nax_64x64_f32",
+        "moe_sort_tokens_by_expert",
+        "moe_gather_sorted_a_bf16",
+        "moe_nvfp4_w4a16_grouped_nax_bf16",
+        "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_bf16",
+        "moe_mxfp8_w8a16_grouped_nax_bf16",
+        "moe_weighted_scatter_reduce_bf16",
+        "gdn_conv1d_prefill_bf16",
+        "gdn_prefill_chunk_wy_nax_fp32",
+        "flash_prefill_nax_4o6_d256_qsa",
+        "flash_prefill_nax_rel_sink_bf16",
     ):
         assert ep in all_eps, f"Expected Week 2/3/4 entry point {ep!r} in catalog"
 
@@ -391,6 +410,31 @@ def test_abi_struct_packing_matches_c_headers() -> None:
     assert u_mtp[6] == pytest.approx(1e-6, rel=1e-6)
     assert u_mtp[7] == pytest.approx(30.0, rel=1e-6)
     assert u_mtp[8:] == (2048, 2048, 16, 0)
+
+    b_mgn = pack_moe_grouped_nax_params(512, 1024, 2048, 256, 8, 64, None, 2048, 2048, 128, 512, 1, 1, 1, 0.0, 0.0)
+    assert len(b_mgn) == 64
+    u_mgn = struct.unpack("<14I2f", b_mgn)
+    assert u_mgn[:6] == (512, 1024, 2048, 256, 8, 64)
+    assert u_mgn[11:14] == (1, 1, 1)
+
+    b_gdnp = pack_gdn_prefill_params(512, 16, 32, 128, 128, 8192, 2048, 4096, 524288, 0, 0, 16, 0, 1, 0, 1e-6)
+    assert len(b_gdnp) == 64
+    u_gdnp = struct.unpack("<15If", b_gdnp)
+    assert u_gdnp[:6] == (512, 16, 32, 128, 128, 8192)
+    assert u_gdnp[15] == pytest.approx(1e-6, rel=1e-6)
+
+    b_qsa_fp = pack_flash_prefill_qsa_params(512, 16, 2, 256, 4096, 4096, 4096, 64, 512, 512, 1, 1, 0.0625)
+    assert len(b_qsa_fp) == 64
+    u_qsa_fp = struct.unpack("<12I3fI", b_qsa_fp)
+    assert u_qsa_fp[:4] == (512, 16, 2, 256)
+    assert u_qsa_fp[12] == pytest.approx(0.0625, rel=1e-6)
+
+    b_rs = pack_flash_prefill_rel_sink_params(512, 24, 8, 128, 16, 1024, 1, 1024, 1024, 128, 512, 512, None, 0.1, 128, 7)
+    assert len(b_rs) == 64
+    u_rs = struct.unpack("<12I2f2I", b_rs)
+    assert u_rs[:6] == (512, 24, 8, 128, 16, 1024)
+    assert u_rs[13] == pytest.approx(0.1, rel=1e-6)
+    assert u_rs[14:] == (128, 7)
 
 
 def test_preprocess_msl_inlines_all_grain_headers() -> None:

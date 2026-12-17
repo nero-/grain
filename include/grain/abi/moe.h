@@ -85,6 +85,29 @@ struct GrainSlidingSinkAttnParams {
     uint32_t _pad0;
 };
 
+// Sorted Expert-Grouped NAX NVFP4 & MXFP8 MoE Prefill (Wave 2A).
+// Shared across moe_sort_tokens_by_expert, moe_nvfp4_w4a16_grouped_nax_bf16,
+// moe_nvfp4_w4a16_grouped_nax_w13_swiglu_bf16, moe_mxfp8_w8a16_grouped_nax_bf16,
+// and moe_weighted_scatter_reduce_bf16.
+struct GrainMoeGroupedNaxParams {
+    uint32_t M;                  // input tokens (up to 2048)
+    uint32_t N;                  // output features per expert (2*I for fused w13; H for w2/scatter)
+    uint32_t K;                  // input features per expert (multiple of 32)
+    uint32_t num_experts;        // E (up to 512)
+    uint32_t top_k;              // active experts per token (up to 8)
+    uint32_t tile_m;             // M_tile for expert grouping (32 or 64)
+    uint32_t max_tiles;          // capacity of tile_* descriptor arrays
+    uint32_t a_stride;           // elements per row in A (>= K; or input stride for scatter)
+    uint32_t b_stride;           // S_elems (align_up(K, 256) for NVFP4, align_up(K, 128) for MXFP8)
+    uint32_t b_scale_stride;     // scale bytes per row (b_stride / 16 NVFP4, b_stride / 32 MXFP8)
+    uint32_t c_stride;           // elements per row in C (>= N; >= N/2 for fused w13; >= H for scatter)
+    uint32_t a_indexed_by_token; // 1 = A row is slot / top_k (w13); 0 = A row is slot (w2)
+    uint32_t s2_per_half;        // 0 = W_s2[e], 1 = W_s2[2*e + (n & 1)] (interleaved gate/up), 2 = W_s2[2*e + (n >= N/2)]
+    uint32_t act_mode;           // GEMM: 0=none, 1=interleaved SwiGLU, 2=interleaved SiTU(softcap); scatter: 0=weighted, 1=unweighted
+    float    gate_softcap;       // > 0 applies gate_softcap * tanh(g / gate_softcap) (Inkling-2 SiTU)
+    float    up_softcap;         // > 0 applies up_softcap * tanh(u / up_softcap) (Inkling-2 SiTU)
+};
+
 #if defined(__METAL_VERSION__) || defined(__cplusplus)
 static_assert(sizeof(GrainRouterTopkParams) == 32, "GrainRouterTopkParams must be 32 bytes");
 static_assert(alignof(GrainRouterTopkParams) == 4, "GrainRouterTopkParams must be 4-byte aligned");
@@ -98,6 +121,8 @@ static_assert(sizeof(GrainNvfp4Params) == 32, "GrainNvfp4Params must be 32 bytes
 static_assert(alignof(GrainNvfp4Params) == 4, "GrainNvfp4Params must be 4-byte aligned");
 static_assert(sizeof(GrainSlidingSinkAttnParams) == 64, "GrainSlidingSinkAttnParams must be 64 bytes");
 static_assert(alignof(GrainSlidingSinkAttnParams) == 4, "GrainSlidingSinkAttnParams must be 4-byte aligned");
+static_assert(sizeof(GrainMoeGroupedNaxParams) == 64, "GrainMoeGroupedNaxParams must be 64 bytes");
+static_assert(alignof(GrainMoeGroupedNaxParams) == 4, "GrainMoeGroupedNaxParams must be 4-byte aligned");
 #endif
 
 #endif // GRAIN_ABI_MOE_H

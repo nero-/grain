@@ -6,6 +6,7 @@ BUILD_DIR := build
 COMMON_SRC := harness/grain_metal4.mm
 COMMON_HDR := harness/grain_metal4.h harness/grain_ref.h harness/grain_m1_gate.h \
 	harness/grain_m2_gate.h harness/grain_m2_w4_gate.h harness/grain_m3_gate.h \
+	harness/grain_w2a_gate.h \
 	include/grain/common.h include/grain/packed_numeric.h \
 	include/grain/abi/linear.h include/grain/abi/norm_rope.h \
 	include/grain/abi/attention.h include/grain/abi/state.h \

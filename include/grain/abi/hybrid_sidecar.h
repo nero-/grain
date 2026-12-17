@@ -24,6 +24,32 @@ struct GrainGdnStepParams {
     uint32_t _pad1;
 };
 
+// Chunked WY NAX GDN Prefill & Parallel Time-Tiled GDN Conv1d Prefill (Wave 2A).
+// Shared across gdn_conv1d_prefill_bf16 and gdn_prefill_chunk_wy_nax_fp32.
+struct GrainGdnPrefillParams {
+    uint32_t M;                   // sequence chunk length (may include trailing positions[t] < 0 padding)
+    uint32_t num_k_heads;         // H_k (e.g. 16 for Qwen4)
+    uint32_t num_v_heads;         // H_v (e.g. 32 for Qwen4; H_v % H_k == 0)
+    uint32_t head_k_dim;          // d_k (128)
+    uint32_t head_v_dim;          // d_v (128)
+    uint32_t conv_channels;       // total conv1d channels C (e.g. 2*Hk*dk + Hv*dv = 8192)
+    uint32_t qk_stride;           // elements per row in Q, K (>= num_k_heads * head_k_dim)
+    uint32_t v_stride;            // elements per row in V / Z / Y (>= num_v_heads * head_v_dim)
+    uint32_t state_row_stride_f32;// floats per ContinuationPool slot (bf16 stride = 2 * state_row_stride_f32)
+    uint32_t s_offset_f32;        // float offset inside slot for this layer's FP32 S_t [Hv, dv, dk]
+    uint32_t conv_offset_bf16;    // bfloat offset inside slot for this layer's conv tail [C, 3]
+    uint32_t num_state_rows;      // total rows in ContinuationPool (row 0 = immutable null row!)
+    uint32_t decay_is_log;        // 0 = decay buffer holds gamma = exp(g_t), 1 = decay buffer holds g_t <= 0
+    uint32_t has_gated_rmsnorm;   // 1 = fuse per-head RMSNorm + gate(z) in epilogue
+    uint32_t gate_mode;           // GDN: 0=sigmoid(z), 1=silu(z); Conv1d: 1=apply SiLU(bfloat(conv)), 0=raw
+    float    rms_eps;             // RMSNorm epsilon (e.g. 1e-6f)
+};
+
+// Per-(chunk, v_head) workspace bytes for 2-stage FLA Chunked WY NAX GDN prefill
+// (chunk_size = 64, dk = dv = 128):
+//   W[64,128] + U0[64,128] + M_causal[64,64] + QG[64,128] + KT[128,64] (bf16) + 64B meta = 73792 B.
+#define GRAIN_GDN_WY_CHUNK_BYTES 73792u
+
 struct GrainQsaAttnParams {
     uint32_t M;                 // query tokens (extend) or B (decode)
     uint32_t B;                 // batch size
@@ -83,6 +109,8 @@ struct GrainSubspaceSteerParams {
 #if defined(__METAL_VERSION__) || defined(__cplusplus)
 static_assert(sizeof(GrainGdnStepParams) == 48, "GrainGdnStepParams must be 48 bytes");
 static_assert(alignof(GrainGdnStepParams) == 4, "GrainGdnStepParams must be 4-byte aligned");
+static_assert(sizeof(GrainGdnPrefillParams) == 64, "GrainGdnPrefillParams must be 64 bytes");
+static_assert(alignof(GrainGdnPrefillParams) == 4, "GrainGdnPrefillParams must be 4-byte aligned");
 static_assert(sizeof(GrainQsaAttnParams) == 64, "GrainQsaAttnParams must be 64 bytes");
 static_assert(alignof(GrainQsaAttnParams) == 4, "GrainQsaAttnParams must be 4-byte aligned");
 static_assert(sizeof(GrainHcMixParams) == 32, "GrainHcMixParams must be 32 bytes");

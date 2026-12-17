@@ -4,6 +4,7 @@
 #include "grain_m2_gate.h"
 #include "grain_m2_w4_gate.h"
 #include "grain_m3_gate.h"
+#include "grain_w2a_gate.h"
 #include "grain/abi/linear.h"
 #include "grain/abi/moe.h"
 #include "grain/abi/hybrid_sidecar.h"
@@ -55,7 +56,12 @@ struct KernelSuite {
         };
 
         std::vector<FileEntry> files = {
-            {"kernels/linear/gemm_bf16.metal", tile_kernels("gemm_bf16")},
+            {"kernels/linear/gemm_bf16.metal", [&]() {
+                auto v = tile_kernels("gemm_bf16");
+                v.push_back({"gemm_bf16_out_64x64", 128u});
+                v.push_back({"gemm_bf16_out_128x64", 128u});
+                return v;
+            }()},
             {"kernels/linear/gemm_fp16.metal", tile_kernels("gemm_fp16")},
             {"kernels/linear/gemm_int8.metal", tile_kernels("gemm_int8")},
             {"kernels/linear/act_quant_int8_per_row.metal", {{"act_quant_int8_per_row", 256u}}},
@@ -86,6 +92,11 @@ struct KernelSuite {
             {"kernels/linear/gemm_mxfp4_a4.metal", tile_kernels("gemm_mxfp4_a4")},
             {"kernels/linear/act_pack_mxfp8.metal", {{"act_pack_mxfp8", 128u}}},
             {"kernels/linear/gemm_mxfp8_a8.metal", tile_kernels("gemm_mxfp8_a8")},
+            {"kernels/linear/gemm_mxfp8_w8a16_nax.metal", {
+                {"gemm_mxfp8_w8a16_nax_64x64_bf16", 128u},
+                {"gemm_mxfp8_w8a16_nax_128x64_bf16", 128u},
+                {"gemm_mxfp8_w8a16_nax_64x64_f32", 128u},
+            }},
             {"kernels/linear/qmv4_mxfp4.metal", {
                 {"qmv4_mxfp4_bm1", 128u}, {"qmv4_mxfp4_bm2", 128u},
                 {"qmv4_mxfp4_bm4", 128u}, {"qmv4_mxfp4_bm8", 128u},
@@ -126,6 +137,8 @@ struct KernelSuite {
             {"kernels/attention/flash_prefill_nax.metal", {
                 {"flash_prefill_nax_bf16", 128u}, {"flash_prefill_nax_fp8", 128u},
                 {"flash_prefill_nax_4o6", 128u},
+                {"flash_prefill_nax_4o6_d256_qsa", 128u},
+                {"flash_prefill_nax_rel_sink_bf16", 128u},
             }},
             // M1 Continuation State & Row kernels
             {"kernels/state/state_copy.metal", {{"state_copy_bytes", 256u}}},
@@ -163,6 +176,8 @@ struct KernelSuite {
             // M2 Week 4 Hybrid (GDN FP32, QSA D=256, 4-stream HC, PLE) & DUO Sidecar kernels
             {"kernels/hybrid/gdn_recurrence.metal", {
                 {"gdn_decode_step_fp32", 128u}, {"gdn_prefill_chunk_fp32", 128u},
+                {"gdn_conv1d_prefill_bf16", 128u}, {"gdn_wy_intra_chunk_fp32", 128u},
+                {"gdn_prefill_chunk_wy_nax_fp32", 128u}, {"gdn_gated_rmsnorm_bf16", 128u},
             }},
             {"kernels/hybrid/qsa_attention.metal", {
                 {"qsa_decode_bf16_d256", 128u}, {"qsa_decode_fp8_d256", 128u},
@@ -207,6 +222,20 @@ struct KernelSuite {
             {"kernels/spec/mtp_dspark.metal", {
                 {"mtp_fuse_embed_hidden_bf16", 128u},
                 {"dspark_markov_step_bf16", 256u},
+            }},
+            // Wave 2A Sorted Expert-Grouped NAX NVFP4 & MXFP8 MoE Prefill
+            {"kernels/moe/moe_grouped_nax.metal", {
+                {"moe_sort_tokens_by_expert", 256u},
+                {"moe_gather_sorted_a_bf16", 256u},
+                {"moe_nvfp4_w4a16_grouped_nax_bf16", 128u},
+                {"moe_nvfp4_w4a16_grouped_nax_w13_swiglu_bf16", 128u},
+                {"moe_nvfp4_w4a16_grouped_nax_tm32_bf16", 128u},
+                {"moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm32_bf16", 128u},
+                {"moe_nvfp4_w4a16_grouped_nax_tm16_bf16", 128u},
+                {"moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm16_bf16", 128u},
+                {"moe_mxfp8_w8a16_grouped_nax_bf16", 128u},
+                {"moe_mxfp8_w8a16_grouped_nax_w13_swiglu_bf16", 128u},
+                {"moe_weighted_scatter_reduce_bf16", 256u},
             }},
         };
 
@@ -1986,6 +2015,7 @@ int main(int argc, char** argv) {
         grain::m2_gate::run_all_m2_gates(ctx, suite.psos, {stats.passed, stats.failed});
         grain::m2_w4_gate::run_all_m2_w4_gates(ctx, suite.psos, {stats.passed, stats.failed});
         grain::m3_gate::run_all_m3_gates(ctx, suite.psos, {stats.passed, stats.failed});
+        grain::w2a_gate::run_all_w2a_gates(ctx, suite.psos, {stats.passed, stats.failed});
 
         std::printf("\n========================================\n");
         std::printf("GRAIN 4-ARTIFACT GATE SUMMARY: %d PASSED, %d FAILED\n",
