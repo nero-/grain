@@ -1513,6 +1513,345 @@ inline bool test_ring_verify_pipeline(Metal4Context& ctx,
             }
             ++stats.passed;
         }
+
+        // Test C: Realistic V = 248,320, K = 7 (8 rows), T = 0.2, top_k = 20, top_p = 0.95:
+        // Exact CPU FP64 parity (all-accept 8-step, early-reject, and flat fallback) +
+        // GPU median latency gate (< 500 us)!
+        {
+            struct RvRefResult {
+                uint32_t accepted = 0;
+                std::vector<int32_t> emitted;
+            };
+            auto ref_ring_verify_f64 = [](const std::vector<float>& logits,
+                                          uint32_t V_valid,
+                                          uint32_t logits_stride,
+                                          const std::vector<int32_t>& drafts,
+                                          const std::vector<float>& dprobs,
+                                          uint32_t K_b,
+                                          uint32_t K_max,
+                                          float temp,
+                                          uint32_t top_k,
+                                          float top_p,
+                                          uint64_t seed,
+                                          uint64_t ctr) -> RvRefResult {
+                RvRefResult res;
+                res.emitted.assign(K_max + 1u, -1);
+                const float inv_temp = 1.0f / temp;
+                struct Item { float z; uint32_t id; };
+
+                for (uint32_t step = 0; step <= K_b; ++step) {
+                    const float* row = logits.data() + static_cast<size_t>(step) * logits_stride;
+                    std::vector<Item> items;
+                    items.reserve(V_valid);
+                    float max_z = -INFINITY;
+                    for (uint32_t v = 0; v < V_valid; ++v) {
+                        if (std::isfinite(row[v])) {
+                            const float z = row[v] * inv_temp;
+                            if (std::isfinite(z)) {
+                                items.push_back({z, v});
+                                if (z > max_z) max_z = z;
+                            }
+                        }
+                    }
+                    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+                        if (a.z != b.z) return a.z > b.z;
+                        return a.id < b.id;
+                    });
+                    size_t active_n = items.size();
+                    if (top_k > 0u && top_k < active_n) active_n = top_k;
+                    double Z = 0.0;
+                    if (top_p > 0.0f && top_p < 1.0f) {
+                        double pre_Z = 0.0;
+                        for (size_t i = 0; i < active_n; ++i) {
+                            pre_Z += std::exp(static_cast<double>(items[i].z) - static_cast<double>(max_z));
+                        }
+                        const double target_mass = static_cast<double>(top_p) * pre_Z;
+                        double cum = 0.0;
+                        for (size_t i = 0; i < active_n; ++i) {
+                            cum += std::exp(static_cast<double>(items[i].z) - static_cast<double>(max_z));
+                            if (cum >= target_mass) {
+                                active_n = i + 1;
+                                Z = cum;
+                                break;
+                            }
+                        }
+                        if (Z == 0.0) Z = pre_Z;
+                    } else {
+                        for (size_t i = 0; i < active_n; ++i) {
+                            Z += std::exp(static_cast<double>(items[i].z) - static_cast<double>(max_z));
+                        }
+                    }
+                    items.resize(active_n);
+
+                    auto sample_cdf = [&](int32_t exclude_tok, float u_draw) -> int32_t {
+                        std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+                            return a.id < b.id;
+                        });
+                        double running = 0.0;
+                        for (const auto& it : items) {
+                            if (static_cast<int32_t>(it.id) == exclude_tok) continue;
+                            running += std::exp(static_cast<double>(it.z) - static_cast<double>(max_z));
+                        }
+                        if (!(running > 0.0)) {
+                            return (exclude_tok >= 0 && static_cast<uint32_t>(exclude_tok) < V_valid) ? exclude_tok : 0;
+                        }
+                        const double target = static_cast<double>(u_draw) * running;
+                        double cdf = 0.0;
+                        int32_t picked = 0;
+                        for (const auto& it : items) {
+                            if (static_cast<int32_t>(it.id) == exclude_tok) continue;
+                            const double p = std::exp(static_cast<double>(it.z) - static_cast<double>(max_z));
+                            if (p > 0.0) {
+                                picked = static_cast<int32_t>(it.id);
+                                cdf += p;
+                                if (cdf > target) break;
+                            }
+                        }
+                        return picked;
+                    };
+
+                    if (step < K_b) {
+                        const int32_t d = drafts[step];
+                        double p_d = 0.0;
+                        for (const auto& it : items) {
+                            if (static_cast<int32_t>(it.id) == d) {
+                                p_d = std::exp(static_cast<double>(it.z) - static_cast<double>(max_z)) / Z;
+                                break;
+                            }
+                        }
+                        const double q_d = static_cast<double>(dprobs[step]);
+                        const double u_acc = static_cast<double>(m1_gate::ref_philox4x32_10_uniform(seed, ctr + step));
+                        const bool accepted = (p_d > 0.0) && (q_d <= 0.0 || (u_acc * q_d <= p_d));
+                        if (accepted) {
+                            res.emitted[step] = d;
+                        } else {
+                            const float u_res = m1_gate::ref_philox4x32_10_uniform(seed, ctr + K_max);
+                            res.emitted[step] = sample_cdf(d, u_res);
+                            res.accepted = step + 1u;
+                            return res;
+                        }
+                    } else {
+                        const float u_bonus = m1_gate::ref_philox4x32_10_uniform(seed, ctr + K_max);
+                        res.emitted[K_b] = sample_cdf(-1, u_bonus);
+                        res.accepted = K_b + 1u;
+                    }
+                }
+                return res;
+            };
+
+            const uint32_t V248 = 248320u;
+            const uint32_t rows = K_max + 1u; // 8 rows
+            const uint64_t seed = 0x778899AABBCCDDEEull;
+            id<MTLBuffer> bL  = ctx.alloc_buffer(static_cast<size_t>(rows) * V248 * sizeof(float));
+            id<MTLBuffer> bD  = ctx.alloc_buffer(static_cast<size_t>(K_max) * sizeof(int32_t));
+            id<MTLBuffer> bDP = ctx.alloc_buffer(static_cast<size_t>(K_max) * sizeof(float));
+            id<MTLBuffer> bDC = ctx.alloc_buffer(sizeof(uint32_t));
+            id<MTLBuffer> bSl = ctx.alloc_buffer(sizeof(int32_t));
+            id<MTLBuffer> bSd = ctx.alloc_buffer(static_cast<size_t>(num_state_rows) * sizeof(uint64_t));
+            id<MTLBuffer> bCt = ctx.alloc_buffer(static_cast<size_t>(num_state_rows) * sizeof(uint64_t));
+            id<MTLBuffer> bAc = ctx.alloc_buffer((1u + kGuardElems) * sizeof(uint32_t));
+            id<MTLBuffer> bEm = ctx.alloc_buffer((rows + kGuardElems) * sizeof(int32_t));
+            id<MTLBuffer> bP  = ctx.alloc_buffer(sizeof(GrainRingVerifyParams));
+            ctx.commit_residency();
+
+            *static_cast<uint32_t*>(bDC.contents) = K_max;
+            *static_cast<int32_t*>(bSl.contents) = 1;
+            auto* sd = static_cast<uint64_t*>(bSd.contents);
+            auto* ct = static_cast<uint64_t*>(bCt.contents);
+            std::fill(sd, sd + num_state_rows, seed);
+            std::fill(ct, ct + num_state_rows, 0ull);
+
+            auto dispatch_rv = [&](bool ts, double& us_out) -> bool {
+                if (ts) [ctx.counter_heap invalidateCounterRange:NSMakeRange(0, 2)];
+                [ctx.cmd_buf beginCommandBufferWithAllocator:ctx.allocator];
+                id<MTL4ComputeCommandEncoder> enc = [ctx.cmd_buf computeCommandEncoder];
+                if (ts) {
+                    [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                              intoHeap:ctx.counter_heap atIndex:0];
+                }
+                [enc setComputePipelineState:psos.at("ring_verify_accept")];
+                [ctx.arg_table setAddress:bL.gpuAddress atIndex:0];
+                [ctx.arg_table setAddress:bD.gpuAddress atIndex:1];
+                [ctx.arg_table setAddress:bDP.gpuAddress atIndex:2];
+                [ctx.arg_table setAddress:bDC.gpuAddress atIndex:3];
+                [ctx.arg_table setAddress:bSl.gpuAddress atIndex:4];
+                [ctx.arg_table setAddress:bSd.gpuAddress atIndex:5];
+                [ctx.arg_table setAddress:bCt.gpuAddress atIndex:6];
+                [ctx.arg_table setAddress:bAc.gpuAddress atIndex:7];
+                [ctx.arg_table setAddress:bEm.gpuAddress atIndex:8];
+                [ctx.arg_table setAddress:bP.gpuAddress atIndex:9];
+                [enc setArgumentTable:ctx.arg_table];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+                if (ts) {
+                    [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                              intoHeap:ctx.counter_heap atIndex:1];
+                }
+                [enc endEncoding];
+                [ctx.cmd_buf endCommandBuffer];
+                std::string err;
+                if (!ctx.submit_and_wait(err)) return false;
+                if (ts) {
+                    std::vector<uint64_t> ticks;
+                    if (!ctx.read_timestamps(0, 2, ticks) || ticks[1] <= ticks[0]) return false;
+                    us_out = ctx.ticks_to_sec(ticks[1] - ticks[0]) * 1e6;
+                }
+                return true;
+            };
+
+            // Build realistic peaked 8-row logits (V = 248,320)
+            Rng rng248(2483207ull);
+            std::vector<float> logits_peaked(static_cast<size_t>(rows) * V248);
+            std::vector<int32_t> drafts_all_acc(K_max);
+            std::vector<float> dprobs_all_acc(K_max);
+            for (uint32_t s = 0; s < rows; ++s) {
+                float* row = logits_peaked.data() + static_cast<size_t>(s) * V248;
+                for (uint32_t v = 0; v < V248; ++v) {
+                    row[v] = rng248.uniform_pm1() * 3.0f - 2.0f;
+                }
+                for (uint32_t i = 0; i < 40u; ++i) {
+                    row[(i * 4999u + s * 313u + 91u) % V248] = 8.0f + 0.08f * static_cast<float>(i);
+                }
+                if (s < K_max) {
+                    // Highest peak token -> p_d > 0.25, q_d = 0.05 -> guaranteed accept
+                    drafts_all_acc[s] = static_cast<int32_t>((39u * 4999u + s * 313u + 91u) % V248);
+                    dprobs_all_acc[s] = 0.05f;
+                }
+            }
+            std::memcpy(bL.contents, logits_peaked.data(), logits_peaked.size() * sizeof(float));
+
+            GrainRingVerifyParams p248{1u, K_max, cap, V248, V248, 0.2f, 20u, 0.95f, 0u, V248, num_state_rows, 0u};
+            std::memcpy(bP.contents, &p248, sizeof(p248));
+
+            auto run_and_check_case = [&](const char* label,
+                                          const std::vector<float>& host_logits,
+                                          const std::vector<int32_t>& host_drafts,
+                                          const std::vector<float>& host_dprobs,
+                                          uint32_t expected_acc,
+                                          bool measure_time,
+                                          uint32_t top_k_case) -> bool {
+                GrainRingVerifyParams pc = p248;
+                pc.top_k = top_k_case;
+                std::memcpy(bP.contents, &pc, sizeof(pc));
+                std::memcpy(bD.contents, host_drafts.data(), K_max * sizeof(int32_t));
+                std::memcpy(bDP.contents, host_dprobs.data(), K_max * sizeof(float));
+
+                bool parity_ok = true;
+                for (uint64_t run = 0; run < 4ull; ++run) {
+                    const uint64_t c0 = 200ull + run * 16ull;
+                    ct[1] = c0;
+                    poison_f32(bAc.contents, 1u + kGuardElems);
+                    poison_f32(bEm.contents, rows + kGuardElems);
+                    double dummy = 0.0;
+                    if (!dispatch_rv(false, dummy)) { parity_ok = false; break; }
+                    if (!verify_guard_f32(bAc.contents, 1u, kGuardElems) ||
+                        !verify_guard_f32(bEm.contents, rows, kGuardElems)) {
+                        std::printf("[FAIL] ring_verify V=248320 %s guard corrupted!\n", label);
+                        parity_ok = false;
+                        break;
+                    }
+                    const uint32_t got_acc = *static_cast<const uint32_t*>(bAc.contents);
+                    const auto* got_emit = static_cast<const int32_t*>(bEm.contents);
+                    const RvRefResult exp = ref_ring_verify_f64(
+                        host_logits, V248, V248, host_drafts, host_dprobs, K_max, K_max,
+                        0.2f, top_k_case, 0.95f, seed, c0);
+                    if (got_acc != exp.accepted || (expected_acc > 0u && got_acc != expected_acc)) {
+                        std::printf("[FAIL] ring_verify V=248320 %s acc=%u exp=%u (target=%u)\n",
+                                    label, got_acc, exp.accepted, expected_acc);
+                        parity_ok = false;
+                        break;
+                    }
+                    for (uint32_t j = 0; j < rows; ++j) {
+                        if (got_emit[j] != exp.emitted[j]) {
+                            std::printf("[FAIL] ring_verify V=248320 %s emit[%u]=%d exp=%d\n",
+                                        label, j, got_emit[j], exp.emitted[j]);
+                            parity_ok = false;
+                            break;
+                        }
+                    }
+                    if (!parity_ok) break;
+                }
+
+                if (!measure_time) {
+                    if (parity_ok) ++stats.passed;
+                    else ++stats.failed;
+                    return parity_ok;
+                }
+
+                bool time_ok = parity_ok;
+                if (time_ok) {
+                    [ctx.cmd_buf beginCommandBufferWithAllocator:ctx.allocator];
+                    id<MTL4ComputeCommandEncoder> wenc = [ctx.cmd_buf computeCommandEncoder];
+                    [wenc setComputePipelineState:psos.at("ring_verify_accept")];
+                    [ctx.arg_table setAddress:bL.gpuAddress atIndex:0];
+                    [ctx.arg_table setAddress:bD.gpuAddress atIndex:1];
+                    [ctx.arg_table setAddress:bDP.gpuAddress atIndex:2];
+                    [ctx.arg_table setAddress:bDC.gpuAddress atIndex:3];
+                    [ctx.arg_table setAddress:bSl.gpuAddress atIndex:4];
+                    [ctx.arg_table setAddress:bSd.gpuAddress atIndex:5];
+                    [ctx.arg_table setAddress:bCt.gpuAddress atIndex:6];
+                    [ctx.arg_table setAddress:bAc.gpuAddress atIndex:7];
+                    [ctx.arg_table setAddress:bEm.gpuAddress atIndex:8];
+                    [ctx.arg_table setAddress:bP.gpuAddress atIndex:9];
+                    [wenc setArgumentTable:ctx.arg_table];
+                    for (int w = 0; w < 20; ++w) {
+                        [wenc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [wenc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                      visibilityOptions:MTL4VisibilityOptionDevice];
+                    }
+                    [wenc endEncoding];
+                    [ctx.cmd_buf endCommandBuffer];
+                    std::string werr;
+                    if (!ctx.submit_and_wait(werr)) time_ok = false;
+                }
+                std::vector<double> us_list;
+                us_list.reserve(25);
+                for (int it = 0; it < 25 && time_ok; ++it) {
+                    double us = 0.0;
+                    if (!dispatch_rv(true, us)) { time_ok = false; break; }
+                    us_list.push_back(us);
+                }
+                double med_us = 0.0, min_us = 0.0;
+                if (time_ok && !us_list.empty()) {
+                    std::sort(us_list.begin(), us_list.end());
+                    med_us = us_list[us_list.size() / 2];
+                    min_us = us_list[0];
+                    time_ok = (med_us < 500.0);
+                }
+                std::printf("[%s] ring_verify_accept %s (V=248320, K=7, T=0.2, top_k=20, top_p=0.95): parity=%s, med=%.2f us, min=%.2f us [gate < 500 us]\n",
+                            (parity_ok && time_ok) ? "PASS" : "FAIL", label,
+                            parity_ok ? "4/4" : "MISMATCH", med_us, min_us);
+                if (parity_ok && time_ok) ++stats.passed;
+                else ++stats.failed;
+                return (parity_ok && time_ok);
+            };
+
+            // (1) All-accept 8-step case (7 drafts accepted + 1 bonus = 8)
+            bool ok_c = run_and_check_case("all-accept-8step", logits_peaked, drafts_all_acc, dprobs_all_acc, 8u, true, 20u);
+
+            // (2) Early-reject case (draft 0 accepted, draft 1 rejected -> residual sampled -> acc=2)
+            std::vector<int32_t> drafts_early = drafts_all_acc;
+            std::vector<float> dprobs_early = dprobs_all_acc;
+            drafts_early[1] = 17; // background token outside top_k -> p_d = 0 -> guaranteed reject!
+            dprobs_early[1] = 0.99f;
+            ok_c &= run_and_check_case("early-reject-step1", logits_peaked, drafts_early, dprobs_early, 2u, true, 20u);
+
+            // (3) Flat fallback case (overflows 1024 shortlist: verifies radix top_k=20 & top_k=0 fallbacks!)
+            std::vector<float> logits_flat(static_cast<size_t>(rows) * V248);
+            for (uint32_t s = 0; s < rows; ++s) {
+                float* row = logits_flat.data() + static_cast<size_t>(s) * V248;
+                for (uint32_t v = 0; v < V248; ++v) {
+                    row[v] = 0.5f + 0.0005f * static_cast<float>((v * 37u + s * 13u) % 200u);
+                }
+            }
+            std::memcpy(bL.contents, logits_flat.data(), logits_flat.size() * sizeof(float));
+            std::vector<int32_t> drafts_flat(K_max, 0);
+            std::vector<float> dprobs_flat(K_max, 0.99f);
+            ok_c &= run_and_check_case("flat-fallback-topk20", logits_flat, drafts_flat, dprobs_flat, 0u, false, 20u);
+            ok_c &= run_and_check_case("flat-fallback-topk0",  logits_flat, drafts_flat, dprobs_flat, 0u, false, 0u);
+            if (!ok_c) return false;
+        }
         return true;
     }
 }

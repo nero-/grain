@@ -2507,6 +2507,238 @@ inline bool test_philox_sample_suite(Metal4Context& ctx,
             if (guard_ok) ++stats.passed;
             else { ++stats.failed; inv_ok = false; }
         }
+
+        // Realistic V = 248,320 (Qwen4 vocab), T = 0.2, top_k = 20, top_p = 0.95:
+        // CPU FP64 parity (peaked SRAM fast-path + flat fallback paths) + GPU median latency gate (< 150 us)
+        {
+            auto ref_sample_f64 = [](const std::vector<float>& logits,
+                                     float temp,
+                                     uint32_t top_k,
+                                     float top_p,
+                                     uint64_t seed,
+                                     uint64_t ctr) -> int32_t {
+                const uint32_t Vn = static_cast<uint32_t>(logits.size());
+                struct Item { float z; uint32_t id; };
+                std::vector<Item> items(Vn);
+                float max_z = -INFINITY;
+                for (uint32_t v = 0; v < Vn; ++v) {
+                    const float z = logits[v] / temp;
+                    items[v] = {z, v};
+                    if (z > max_z) max_z = z;
+                }
+                std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+                    if (a.z != b.z) return a.z > b.z;
+                    return a.id < b.id;
+                });
+                size_t active_n = Vn;
+                if (top_k > 0u && top_k < active_n) active_n = top_k;
+                if (top_p < 1.0f) {
+                    double pre_Z = 0.0;
+                    for (size_t i = 0; i < active_n; ++i) {
+                        pre_Z += std::exp(static_cast<double>(items[i].z) - static_cast<double>(max_z));
+                    }
+                    const double target_mass = static_cast<double>(top_p) * pre_Z;
+                    double cum = 0.0;
+                    for (size_t i = 0; i < active_n; ++i) {
+                        cum += std::exp(static_cast<double>(items[i].z) - static_cast<double>(max_z));
+                        if (cum >= target_mass) {
+                            active_n = i + 1;
+                            break;
+                        }
+                    }
+                }
+                items.resize(active_n);
+                std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+                    return a.id < b.id;
+                });
+                double Z_final = 0.0;
+                for (const auto& it : items) {
+                    Z_final += std::exp(static_cast<double>(it.z) - static_cast<double>(max_z));
+                }
+                const double u = static_cast<double>(ref_philox4x32_10_uniform(seed, ctr));
+                const double target = u * Z_final;
+                double cdf = 0.0;
+                int32_t picked = -1;
+                for (const auto& it : items) {
+                    const double p = std::exp(static_cast<double>(it.z) - static_cast<double>(max_z));
+                    if (p > 0.0) {
+                        picked = static_cast<int32_t>(it.id);
+                        cdf += p;
+                        if (cdf > target) break;
+                    }
+                }
+                return picked;
+            };
+
+            const uint32_t V248 = 248320u;
+            const uint64_t seed = 0x5A17C0FFEE123456ull;
+            id<MTLBuffer> bufLogits = ctx.alloc_buffer(V248 * sizeof(float));
+            id<MTLBuffer> bufHist   = ctx.alloc_buffer(sizeof(uint32_t));
+            id<MTLBuffer> bufMask   = ctx.alloc_buffer(sizeof(uint32_t));
+            id<MTLBuffer> bufCfgs   = ctx.alloc_buffer(sizeof(GrainLaneSamplingConfig));
+            id<MTLBuffer> bufSeeds  = ctx.alloc_buffer(sizeof(uint64_t));
+            id<MTLBuffer> bufCtrs   = ctx.alloc_buffer(sizeof(uint64_t));
+            id<MTLBuffer> bufToks   = ctx.alloc_buffer(sizeof(int32_t) + kGuardBytes);
+            id<MTLBuffer> bufErrs   = ctx.alloc_buffer(sizeof(uint32_t) + kGuardBytes);
+            id<MTLBuffer> bufP      = ctx.alloc_buffer(sizeof(GrainPhiloxSampleParams));
+            ctx.commit_residency();
+
+            std::memset(bufHist.contents, 0, sizeof(uint32_t));
+            std::memset(bufMask.contents, 0xFF, sizeof(uint32_t));
+            std::memcpy(bufSeeds.contents, &seed, sizeof(seed));
+            GrainPhiloxSampleParams pp{1u, 1u, V248, V248, 0u, 0u, 0u, 0u};
+            std::memcpy(bufP.contents, &pp, sizeof(pp));
+
+            auto dispatch_once = [&](bool ts, double& us_out) -> bool {
+                if (ts) [ctx.counter_heap invalidateCounterRange:NSMakeRange(0, 2)];
+                [ctx.cmd_buf beginCommandBufferWithAllocator:ctx.allocator];
+                id<MTL4ComputeCommandEncoder> enc = [ctx.cmd_buf computeCommandEncoder];
+                if (ts) {
+                    [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                              intoHeap:ctx.counter_heap atIndex:0];
+                }
+                [enc setComputePipelineState:psos.at("philox_sample_f32")];
+                [ctx.arg_table setAddress:bufLogits.gpuAddress atIndex:0];
+                [ctx.arg_table setAddress:bufHist.gpuAddress atIndex:1];
+                [ctx.arg_table setAddress:bufMask.gpuAddress atIndex:2];
+                [ctx.arg_table setAddress:bufCfgs.gpuAddress atIndex:3];
+                [ctx.arg_table setAddress:bufSeeds.gpuAddress atIndex:4];
+                [ctx.arg_table setAddress:bufCtrs.gpuAddress atIndex:5];
+                [ctx.arg_table setAddress:bufToks.gpuAddress atIndex:6];
+                [ctx.arg_table setAddress:bufErrs.gpuAddress atIndex:7];
+                [ctx.arg_table setAddress:bufP.gpuAddress atIndex:8];
+                [enc setArgumentTable:ctx.arg_table];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+                if (ts) {
+                    [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                              intoHeap:ctx.counter_heap atIndex:1];
+                }
+                [enc endEncoding];
+                [ctx.cmd_buf endCommandBuffer];
+                std::string err;
+                if (!ctx.submit_and_wait(err)) return false;
+                if (ts) {
+                    std::vector<uint64_t> ticks;
+                    if (!ctx.read_timestamps(0, 2, ticks) || ticks[1] <= ticks[0]) return false;
+                    us_out = ctx.ticks_to_sec(ticks[1] - ticks[0]) * 1e6;
+                }
+                return true;
+            };
+
+            // (1) Realistic peaked LLM logits (T=0.2, top_k=20, top_p=0.95) -> SRAM shortlist fast-path
+            Rng rng248(2483201ull);
+            std::vector<float> peaked(V248);
+            for (uint32_t v = 0; v < V248; ++v) {
+                peaked[v] = rng248.uniform_pm1() * 3.0f - 2.0f;
+            }
+            for (uint32_t i = 0; i < 48u; ++i) {
+                peaked[(i * 5113u + 137u) % V248] = 8.0f + 0.08f * static_cast<float>(i);
+            }
+            std::memcpy(bufLogits.contents, peaked.data(), V248 * sizeof(float));
+            GrainLaneSamplingConfig cfg_q4{0.2f, 0.95f, 0.0f, 1.0f, 0.0f, 0.0f, 20u, 0u, 1u, 0u, 0u, 0u};
+            std::memcpy(bufCfgs.contents, &cfg_q4, sizeof(cfg_q4));
+
+            bool peaked_parity_ok = true;
+            uint64_t ctr0 = 0ull;
+            std::memcpy(bufCtrs.contents, &ctr0, sizeof(ctr0));
+            for (uint64_t step = 0; step < 16ull; ++step) {
+                poison_bytes(bufToks.contents, sizeof(int32_t) + kGuardBytes);
+                poison_bytes(bufErrs.contents, sizeof(uint32_t) + kGuardBytes);
+                double dummy = 0.0;
+                if (!dispatch_once(false, dummy)) { peaked_parity_ok = false; break; }
+                const int32_t got_tok = *static_cast<const int32_t*>(bufToks.contents);
+                const uint32_t got_err = *static_cast<const uint32_t*>(bufErrs.contents);
+                const int32_t exp_tok = ref_sample_f64(peaked, 0.2f, 20u, 0.95f, seed, step);
+                if (got_err != GRAIN_SAMPLE_OK || got_tok != exp_tok ||
+                    !verify_guard_bytes(bufToks.contents, sizeof(int32_t), kGuardBytes) ||
+                    !verify_guard_bytes(bufErrs.contents, sizeof(uint32_t), kGuardBytes)) {
+                    std::printf("[FAIL] philox_sample V=248320 peaked step=%llu: got=%d (err=%u) exp=%d\n",
+                                static_cast<unsigned long long>(step), got_tok, got_err, exp_tok);
+                    peaked_parity_ok = false;
+                    break;
+                }
+            }
+
+            // Timed GPU latency check (20-dispatch burst warmup matching qmv4_mxfp4_bm1 + 25 timed dispatches)
+            bool time_ok = peaked_parity_ok;
+            if (time_ok) {
+                [ctx.cmd_buf beginCommandBufferWithAllocator:ctx.allocator];
+                id<MTL4ComputeCommandEncoder> wenc = [ctx.cmd_buf computeCommandEncoder];
+                [wenc setComputePipelineState:psos.at("philox_sample_f32")];
+                [ctx.arg_table setAddress:bufLogits.gpuAddress atIndex:0];
+                [ctx.arg_table setAddress:bufHist.gpuAddress atIndex:1];
+                [ctx.arg_table setAddress:bufMask.gpuAddress atIndex:2];
+                [ctx.arg_table setAddress:bufCfgs.gpuAddress atIndex:3];
+                [ctx.arg_table setAddress:bufSeeds.gpuAddress atIndex:4];
+                [ctx.arg_table setAddress:bufCtrs.gpuAddress atIndex:5];
+                [ctx.arg_table setAddress:bufToks.gpuAddress atIndex:6];
+                [ctx.arg_table setAddress:bufErrs.gpuAddress atIndex:7];
+                [ctx.arg_table setAddress:bufP.gpuAddress atIndex:8];
+                [wenc setArgumentTable:ctx.arg_table];
+                for (int w = 0; w < 20; ++w) {
+                    [wenc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [wenc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                  visibilityOptions:MTL4VisibilityOptionDevice];
+                }
+                [wenc endEncoding];
+                [ctx.cmd_buf endCommandBuffer];
+                std::string werr;
+                if (!ctx.submit_and_wait(werr)) time_ok = false;
+            }
+            std::vector<double> us_list;
+            us_list.reserve(25);
+            for (int it = 0; it < 25 && time_ok; ++it) {
+                double us = 0.0;
+                if (!dispatch_once(true, us)) { time_ok = false; break; }
+                us_list.push_back(us);
+            }
+            double med_us = 0.0, min_us = 0.0;
+            if (time_ok && !us_list.empty()) {
+                std::sort(us_list.begin(), us_list.end());
+                med_us = us_list[us_list.size() / 2];
+                min_us = us_list[0];
+                time_ok = (med_us < 150.0);
+            }
+            std::printf("[%s] philox_sample_f32 (V=248320, T=0.2, top_k=20, top_p=0.95): parity=%s, med=%.2f us, min=%.2f us [gate < 150 us]\n",
+                        (peaked_parity_ok && time_ok) ? "PASS" : "FAIL",
+                        peaked_parity_ok ? "16/16" : "MISMATCH", med_us, min_us);
+            if (peaked_parity_ok && time_ok) ++stats.passed;
+            else { ++stats.failed; inv_ok = false; }
+
+            // (2) Flat fallback logits (forces shortlist > 1024 overflow!):
+            //     (a) top_k=20, top_p=0.95 (radix top_k -> SRAM)
+            //     (b) top_k=0,  top_p=0.95 (full coalesced binary-search + 128-block CDF)
+            std::vector<float> flat(V248);
+            for (uint32_t v = 0; v < V248; ++v) {
+                flat[v] = 0.5f + 0.0005f * static_cast<float>((v * 37u) % 200u);
+            }
+            std::memcpy(bufLogits.contents, flat.data(), V248 * sizeof(float));
+
+            bool flat_ok = true;
+            for (uint32_t tk : {20u, 0u}) {
+                GrainLaneSamplingConfig cfg_flat{0.2f, 0.95f, 0.0f, 1.0f, 0.0f, 0.0f, tk, 0u, 1u, 0u, 0u, 0u};
+                std::memcpy(bufCfgs.contents, &cfg_flat, sizeof(cfg_flat));
+                uint64_t c0 = 1000ull + tk;
+                std::memcpy(bufCtrs.contents, &c0, sizeof(c0));
+                for (uint64_t step = 0; step < 4ull; ++step) {
+                    double dummy = 0.0;
+                    if (!dispatch_once(false, dummy)) { flat_ok = false; break; }
+                    const int32_t got_tok = *static_cast<const int32_t*>(bufToks.contents);
+                    const uint32_t got_err = *static_cast<const uint32_t*>(bufErrs.contents);
+                    const int32_t exp_tok = ref_sample_f64(flat, 0.2f, tk, 0.95f, seed, c0 + step);
+                    if (got_err != GRAIN_SAMPLE_OK || got_tok != exp_tok) {
+                        std::printf("[FAIL] philox_sample V=248320 flat fallback (top_k=%u, step=%llu): got=%d (err=%u) exp=%d\n",
+                                    tk, static_cast<unsigned long long>(step), got_tok, got_err, exp_tok);
+                        flat_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (flat_ok) ++stats.passed;
+            else { ++stats.failed; inv_ok = false; }
+        }
         return inv_ok;
     }
 }
